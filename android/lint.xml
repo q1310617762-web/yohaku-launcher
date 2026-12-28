@@ -1,0 +1,44 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  余白 YOHAKU 的 Lint 配置。
+  build.sh 不走 Gradle，Lint 只在手动 QA 时用 CLI 跑：
+    lint.bat --sources android\src --resources android\res
+             --classpath ... --text lint-report.txt android
+  这里只关闭「已经确认、由本项目的桌面/侧载形态决定」的检查；真实的安全/正确性问题
+  仍保持默认 severity。
+-->
+<lint>
+    <!-- 桌面必须读取所有已安装应用；不是普通 App 的包可见性诉求 -->
+    <issue id="QueryAllPackagesPermission" severity="ignore" />
+    <!-- PACKAGE_USAGE_STATS / BIND_APPWIDGET / WRITE_SECURE_SETTINGS 由用户显式授权或 adb 授予 -->
+    <issue id="ProtectedPermissions" severity="ignore" />
+    <!-- versionCode/versionName 由 aapt2 命令注入，CLI Lint 看不到 -->
+    <issue id="MissingVersion" severity="ignore" />
+    <!-- READ_SMS / READ_CALL_LOG 等会被误报为 permission typo，实为合法权限 -->
+    <issue id="SystemPermissionTypo" severity="ignore" />
+    <!-- 自用侧载桌面，不进入应用商店；图标形状/密度的商店规范不适用 -->
+    <issue id="IconLauncherShape" severity="ignore" />
+    <issue id="IconDuplicates" severity="ignore" />
+    <issue id="IconMissingDensityFolder" severity="ignore" />
+    <issue id="IconDensities" severity="ignore" />
+    <issue id="MonochromeLauncherIcon" severity="ignore" />
+    <!-- minSdk=31，自适应图标目录的 v26 限定不影响运行 -->
+    <issue id="ObsoleteSdkInt" severity="ignore" />
+    <!-- allowBackup=false 已满足自用包要求；不处理设备迁移（迁移有独立迁移包） -->
+    <issue id="DataExtractionRules" severity="ignore" />
+    <!-- 不需要商店上架检查 -->
+    <issue id="GoogleAppIndexingWarning" severity="ignore" />
+    <!-- 中文/英文资源都只在默认资源里，MissingTranslation 不适用 -->
+    <issue id="MissingTranslation" severity="ignore" />
+    <issue id="MissingDefaultResource" severity="ignore" />
+    <issue id="ExtraTranslation" severity="ignore" />
+    <!-- 项目无 Gradle/AndroidX，第三方 jar 里含标准类属正常 -->
+    <issue id="InvalidPackage" severity="ignore" />
+    <!-- targetSdk 35 已是最新；此项仅对旧 target 生效 -->
+    <issue id="OldTargetApi" severity="ignore" />
+    <issue id="ExpiredTargetSdkVersion" severity="ignore" />
+    <!-- 用户自己的机场订阅很多仍是 http://；产品需要允许明文订阅，取舍与原因见 res/xml/network_security_config.xml -->
+    <issue id="InsecureBaseConfiguration" severity="ignore" />
+    <!-- assets 下素材由脚本/设计工作流管理，不作为 Android resource 使用 -->
+    <issue id="UnusedResources" severity="ignore" />
+</lint>

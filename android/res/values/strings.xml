@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="voice_ime_accessibility_desc">点余白麦克风时，自动点一下当前输入法的语音输入按钮，用输入法自己的识别和麦克风。</string>
+    </resources>

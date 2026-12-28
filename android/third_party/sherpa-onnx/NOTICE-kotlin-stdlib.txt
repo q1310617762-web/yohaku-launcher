@@ -1,0 +1,5 @@
+Kotlin Standard Library
+Copyright 2010-2026 JetBrains s.r.o. and Kotlin Programming Language contributors
+
+The Kotlin standard library is distributed under the Apache License, Version 2.0.
+See LICENSE-kotlin-stdlib (the Apache-2.0 text) and https://github.com/JetBrains/kotlin.

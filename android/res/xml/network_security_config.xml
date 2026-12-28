@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  机场订阅地址经常是 http://（不少中小机场没配 HTTPS）。
+  targetSdk 35 默认禁止明文 HTTP，实测会直接报
+  「Cleartext HTTP traffic to xxx not permitted」，导入与自动刷新全部失败。
+
+  机场域名无法枚举，只能整体放开明文。风险可控：本项目联网只有两处——
+  天气（open-meteo / weather.com.cn，本来就走 HTTPS）和订阅下载（用户自己的地址）。
+  不放开的代价是「http 订阅完全不能用」，这个代价远大于明文的风险。
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

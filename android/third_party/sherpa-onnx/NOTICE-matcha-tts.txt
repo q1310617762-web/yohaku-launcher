@@ -1,0 +1,16 @@
+Matcha-TTS Chinese (Baker) — bundled offline voice
+==================================================
+
+Acoustic model : matcha-icefall-zh-baker / model-steps-3.onnx
+Vocoder        : vocos-22khz-univ.onnx
+Source         : https://github.com/k2-fsa/sherpa-onnx/releases/tag/tts-models
+                 https://hf-mirror.com/csukuangfj/matcha-icefall-zh-baker
+Runtime        : sherpa-onnx (Apache-2.0), https://github.com/k2-fsa/sherpa-onnx
+
+The acoustic model was trained with the DataBaker Chinese Baker corpus.
+That dataset is licensed for non-commercial use only. This app is a
+personal, non-commercial project and does not redistribute the model
+separately; the model is embedded only for on-device speech synthesis.
+
+Dataset terms: https://en.data-baker.com/datasets/freeDatasets/
+Model card    : https://k2-fsa.github.io/sherpa/onnx/tts/all/Chinese/matcha-icefall-zh-baker.html

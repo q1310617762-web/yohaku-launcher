@@ -1,0 +1,184 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.yohaku.launcher"
+    android:usesCleartextTraffic="true">
+
+    <uses-sdk android:minSdkVersion="31" android:targetSdkVersion="35" />
+
+    <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" />
+    <uses-permission android:name="android.permission.PACKAGE_USAGE_STATS" />
+    <uses-permission android:name="android.permission.BIND_APPWIDGET" />
+    <!-- 从桌面发起卸载：系统卸载器要求调用方声明此普通权限 -->
+    <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+    <uses-permission android:name="android.permission.READ_SMS" />
+    <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
+    <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.READ_CALL_LOG" />
+    <uses-permission android:name="android.permission.READ_CALENDAR" />
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 余白投送：电脑拖照片/文件到屏幕边缘后，在任意界面（桌面/其它 App/游戏）弹悬浮窗预览 -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- 余白 · 后台在线：设置页「后台防杀保活」一键把余白加入电池优化白名单（Doze 下不断投送） -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+    <!-- 键盘语音：首次安装后由 adb 授权，用于自动打开余白自己的无障碍服务 -->
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
+    <!-- 通话短信类磁贴依赖的通话功能在平板上可能不存在；不强制设备带电话硬件 -->
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
+
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <!-- 余白投送小窗点击：查找系统自带的图片编辑器 / 图库（通用，不写死包名） -->
+        <intent>
+            <action android:name="android.intent.action.EDIT" />
+            <data android:mimeType="image/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="image/*" />
+        </intent>
+    </queries>
+
+    <application
+        android:label="余白"
+        android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
+        android:theme="@style/YohakuTheme"
+        android:allowBackup="false"
+        android:hardwareAccelerated="true"
+        android:networkSecurityConfig="@xml/network_security_config"
+        android:extractNativeLibs="true"
+        android:appCategory="productivity"
+        android:isGame="false"
+        android:supportsRtl="true">
+
+        <!-- 余白投送：粘贴中转图片的只读 ContentProvider（cacheDir/paste_share → 临时授权给微信/QQ 读图） -->
+        <provider
+            android:name=".DropFileProvider"
+            android:authorities="com.yohaku.launcher.dropfiles"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:stateNotNeeded="true"
+            android:excludeFromRecents="true"
+            android:windowSoftInputMode="adjustResize"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.HOME" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- 机场节点分享链接：点开即可导入余白内置 VPN -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="vless" />
+                <data android:scheme="vmess" />
+                <data android:scheme="trojan" />
+                <data android:scheme="ss" />
+            </intent-filter>
+        </activity>
+
+        <!-- 预览：WebView 加载磁贴三尺寸 + 动效 HTML demo -->
+        <activity
+            android:name=".DemoActivity"
+            android:exported="false"
+            android:label="磁贴 Demo 预览"
+            android:theme="@style/YohakuTheme" />
+
+        <!-- 余白投送 · 共享文件夹：电脑 / 手机 / 平板共用一份文件列表，任意终端删除同步 -->
+        <activity
+            android:name=".DropLibraryActivity"
+            android:exported="false"
+            android:label="共享文件夹"
+            android:theme="@style/YohakuTheme"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode" />
+
+        <!-- 键盘语音：点面板麦克风后，读取输入法窗口并点它的语音按钮；录音/识别都由输入法完成 -->
+        <service
+            android:name=".VoiceImeAccessibilityService"
+            android:label="余白 · 键盘语音"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/voice_ime_accessibility" />
+        </service>
+
+        <!-- 余白投送 · 粘贴中转：长按小窗拖进聊天输入框时，临时当 0.2s 默认输入法，
+             拿到聊天软件输入框的 InputConnection 发标准 KEYCODE_PASTE（微信弹「发送到当前聊天」预览），
+             然后立刻切回原输入法；不显示任何键盘界面。 -->
+        <service
+            android:name=".PasteImeService"
+            android:label="余白 · 粘贴中转"
+            android:permission="android.permission.BIND_INPUT_METHOD"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.view.InputMethod" />
+            </intent-filter>
+            <meta-data
+                android:name="android.view.im"
+                android:resource="@xml/yohaku_paste_ime" />
+        </service>
+
+        <!-- 正在播放 / 媒体会话：需要「通知使用权」才能读活跃 MediaSession。
+             同一服务也解析购物 App 的物流通知；只读包名白名单内的通知，不注册播放器。 -->
+        <service
+            android:name=".MediaSessionWatcher"
+            android:label="余白 · 磁贴信息"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+
+        <!-- 余白内置 VPN：VpnService 建 TUN，内置 Xray-core 接管流量，不再依赖第三方客户端 -->
+        <service
+            android:name=".XrayVpnService"
+            android:label="余白 VPN"
+            android:exported="true"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:foregroundServiceType="specialUse">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="vpn" />
+        </service>
+
+        <!-- 余白 · 后台在线守护：投送开着时保活（FGS + START_STICKY），桌面被系统回收后自动拉起并续跑隔空投送 -->
+        <service
+            android:name=".DropGuardService"
+            android:label="余白 · 后台在线"
+            android:exported="false"
+            android:foregroundServiceType="specialUse">
+            <property
+                android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="Keep home launcher alive so nearby file drop polling stays connected when another app is in the foreground" />
+        </service>
+    </application>
+</manifest>
+
+
+
