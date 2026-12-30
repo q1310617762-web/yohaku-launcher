@@ -11,6 +11,7 @@
 #   YOHKAU_KEY_PASS                   optional: defaults to YOHKAU_KS_PASS
 #   PYTHON                            optional: python3 / python executable
 #   YOHKAU_ASSETS_DIR                 optional: directory containing app assets (default: android/assets)
+#   YOHKAU_ABIS                       optional: comma-separated ABIs, default: arm64-v8a,armeabi-v7a
 #
 # Outputs:
 #   build/Yohaku.apk            when a keystore is supplied
@@ -72,6 +73,9 @@ APP="Yohaku"
 VER_CODE=232
 VER_NAME=0.3.218
 ASSETS="${YOHKAU_ASSETS_DIR:-$ROOT/assets}"
+# Release builds ship arm64 + 32-bit ARM; append x86/x86_64 only for emulator builds.
+ABIS="${YOHKAU_ABIS:-arm64-v8a,armeabi-v7a}"
+export YOHKAU_ABIS="$ABIS"
 LIBXRAY_AAR="$ROOT/third_party/libxray/android/libxray-android/aar"
 SHERPA_DIR="$ROOT/third_party/sherpa-onnx"
 SHERPA_CLASSES="$SHERPA_DIR/classes.jar"
@@ -121,6 +125,7 @@ if [ -d "$ROOT/tests" ]; then
     "$JAVA/javac$EXE" -encoding UTF-8 -classpath "$OUT/classes" -d "$OUT/test-classes" "${TEST_SRC[@]}"
     "$JAVA/java$EXE" -cp "$OUT/classes${CP_SEP}$OUT/test-classes" com.yohaku.launcher.EndpointPolicyTest
     "$JAVA/java$EXE" -cp "$OUT/classes${CP_SEP}$OUT/test-classes" com.yohaku.launcher.HttpRangeTest
+    "$JAVA/java$EXE" -cp "$OUT/classes${CP_SEP}$OUT/test-classes" com.yohaku.launcher.LocalSendCryptoTest
   fi
 fi
 
@@ -144,18 +149,22 @@ apk, dex_dir, assets_root = sys.argv[1], sys.argv[2], sys.argv[3]
 with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
     for dex in sorted(glob.glob(os.path.join(dex_dir, "classes*.dex"))):
         z.write(dex, os.path.basename(dex))
+    skip_assets = {"assets/zzz/index.music_v2.draft.html"}
     if os.path.isdir(assets_root):
         for base, dirs, files in os.walk(assets_root):
             for f in files:
                 full = os.path.join(base, f)
                 rel = os.path.relpath(full, os.path.dirname(assets_root)).replace("\\", "/")
+                if rel in skip_assets:
+                    continue
                 if f.lower().endswith(".mp4"):
                     z.write(full, rel, compress_type=zipfile.ZIP_STORED)
                 else:
                     z.write(full, rel)
     root = os.path.dirname(assets_root)
+    abis = [a.strip() for a in os.environ.get("YOHKAU_ABIS", "arm64-v8a,armeabi-v7a").split(",") if a.strip()]
     libs = os.path.join(root, "third_party", "libxray", "android", "libxray-android", "aar", "jni")
-    for abi in ("arm64-v8a", "armeabi-v7a", "x86", "x86_64"):
+    for abi in abis:
         so = os.path.join(libs, abi, "libgojni.so")
         if os.path.isfile(so):
             z.write(so, "lib/%s/libgojni.so" % abi)
@@ -166,11 +175,11 @@ with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
     if os.path.isfile(xray_core_license):
         z.write(xray_core_license, "assets/xray/LICENSE-Xray-core")
     sherpa_jni = os.path.join(root, "third_party", "sherpa-onnx", "jni")
-    for abi in ("arm64-v8a", "armeabi-v7a", "x86_64"):
+    for abi in abis:
         so = os.path.join(sherpa_jni, abi, "libsherpa-onnx-jni.so")
         if os.path.isfile(so):
             z.write(so, "lib/%s/libsherpa-onnx-jni.so" % abi)
-        else:
+        elif abi != "x86":
             raise SystemExit("missing sherpa jni for %s" % abi)
     for name in ("LICENSE-sherpa-onnx.txt", "NOTICE-matcha-tts.txt"):
         p = os.path.join(root, "third_party", "sherpa-onnx", name)

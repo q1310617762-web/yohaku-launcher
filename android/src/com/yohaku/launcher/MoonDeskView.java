@@ -251,6 +251,9 @@ public class MoonDeskView extends View {
     private float icCy, icRingRx, icRingRy, icTilt;    // 横屏星轨环
     private float dotCx, dotY, dotStep;                // 十二座周刻度
     private float dustX0, dustX1, dustYTop, dustYBot;  // 星尘漂移范围
+    // 三键导航栏（经典导航键）高度：0 = 手势导航（不预留，保持原样）。>0 时 Dock / 底注整体抬到导航栏上方，
+    // 壁纸仍铺到屏幕底；周刻度 / 星弧图标靠 applyNavPortrait 略收，避免 Dock 环顶到刻度点。
+    private int navInsetPx = 0;
 
     // —— 静态 HUD 版式 ——
     private float moonCx, moonCy, moonR, moonLabelY;
@@ -533,11 +536,51 @@ public class MoonDeskView extends View {
 
     @Override protected void onSizeChanged(int w, int h, int ow, int oh) {
         super.onSizeChanged(w, h, ow, oh);
+        relayout();
+    }
+
+    /** 宿主（MainActivity.applyInsets）：系统三键导航栏高度变化 → 重排桌面。0 = 手势导航，保持原样。 */
+    public void setNavInset(int px) {
+        px = Math.max(0, px);
+        if (px == navInsetPx) return;
+        navInsetPx = px;
+        relayout();
+    }
+
+    private void relayout() {
+        int w = getWidth(), h = getHeight();
         if (w <= 0 || h <= 0) return;
         landMode = w > h;
         computeLayout(landMode);
         applyTallPortrait(w, h);
+        applyNavPortrait(w, h);
         invalidate();
+    }
+
+    /** 与 onDraw 同一套「等比铺满」系数：设计 → 屏幕像素 */
+    private float fitK(int w, int h) {
+        float kw = w / (float) dw;
+        return (h / kw >= dh - 0.5f) ? kw : h / (float) dh;
+    }
+
+    /** 三键导航栏占用的设计行数（设备 px ÷ 缩放） */
+    private float navRows() {
+        int w = getWidth(), h = getHeight();
+        if (navInsetPx <= 0 || w <= 0 || h <= 0) return 0f;
+        float kk = fitK(w, h);
+        return kk > 0f ? navInsetPx / kk : 0f;
+    }
+
+    /** 竖屏三键导航：底注 / Dock 在 onDraw 里靠 bottomY − navRows 上移；星弧图标行与周刻度按比例收一点，
+     *  给上移后的 Dock 刻度环让出间距（平板 1600×2560 时：图标行 −23 行、周刻度 −67 行）。 */
+    private void applyNavPortrait(int w, int h) {
+        if (navInsetPx <= 0 || landMode) return;
+        float nd = navRows();
+        if (nd <= 0f) return;
+        icY -= nd * 0.18f;
+        icBackY -= nd * 0.18f;
+        dotY -= nd * 0.52f;
+        dustYBot -= nd * 0.30f;
     }
 
     /** 比 10:16 更细长的竖屏（折叠外屏 1176×2480 / 手机 1080×2400 等）：按宽铺满后底部多出一截可用高度，
@@ -1388,6 +1431,8 @@ public class MoonDeskView extends View {
         canvas.save();
         canvas.translate(ox, oy);
         canvas.scale(k, k);
+        // 三键导航栏：底注 / Dock 的锚点整体上移导航栏高度的设计行数（壁纸仍铺到屏幕底）
+        float bottomYEff = bottomY - (navInsetPx > 0 ? navInsetPx / k : 0f);
         // 统一在「1600×2560 / 2560×1600」设计坐标系里画
         float t = animT();
         boolean reduce = rm();
@@ -1401,14 +1446,14 @@ public class MoonDeskView extends View {
         if (!landMode) {
             drawHudPortrait(canvas);
             drawCalendar(canvas);
-            drawDock(canvas, 800f, bottomY - 234f);
-            drawBottom(canvas, bottomY, 800f, 1504f);
+            drawDock(canvas, 800f, bottomYEff - 234f);
+            drawBottom(canvas, bottomYEff, 800f, 1504f);
             drawStage(canvas, t, reduce);
         } else {
             drawHudLandscape(canvas);
             drawCalendar(canvas);
-            drawDock(canvas, 1280f, bottomY - 234f);
-            drawBottom(canvas, bottomY, 1280f, 2464f);
+            drawDock(canvas, 1280f, bottomYEff - 234f);
+            drawBottom(canvas, bottomYEff, 1280f, 2464f);
             drawStage(canvas, t, reduce);
         }
         pageAlpha = 1f;
@@ -2601,7 +2646,7 @@ public class MoonDeskView extends View {
     }
 
     private int hitDock(float dx, float dy) {
-        float bottomY = getHeight() / k;
+        float bottomY = getHeight() / k - (navInsetPx > 0 ? navInsetPx / k : 0f);
         float cy = bottomY - 234f;
         float cx = landMode ? 1280f : 800f;
         for (int i = 0; i < 4; i++) {
@@ -2612,7 +2657,7 @@ public class MoonDeskView extends View {
     }
 
     private boolean hitAppsHint(float dx, float dy) {
-        float bottomY = getHeight() / k;
+        float bottomY = getHeight() / k - (navInsetPx > 0 ? navInsetPx / k : 0f);
         float cx = landMode ? 1280f : 800f;
         return Math.abs(dx - cx) <= 210f && dy >= bottomY - 110f && dy <= bottomY - 24f;
     }

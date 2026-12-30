@@ -174,6 +174,10 @@ public class MoonTrackView extends FrameLayout {
     private float Wd = 1600f;
     private float Hd = 2560f;
     private boolean land = false;
+    /** 手机竖屏专属版式：窄长屏（宽高比 < 0.58，手机 / 折叠外屏）放大字号与触控尺寸，平板/横屏不变 */
+    private boolean phone = false;
+    /** 手机竖屏文字放大系数（平板/横屏恒 1，保证原版式逐像素不变） */
+    private float tsf = 1f;
     private float insetTopD = 0f, insetBottomD = 0f, insetImeD = 0f;
     private int insetTopPx = 0, insetBottomPx = 0, insetImePx = 0;
 
@@ -223,6 +227,10 @@ public class MoonTrackView extends FrameLayout {
     private boolean introMode = false;
     private float introT = 0f;
     private float introNodeDy = 0f, introLabelMul = 1f, introLabelDy = 0f;
+    // 全部应用页动态壁纸（录屏处理后的循环视频，见 MoonVideoBg）：下层 TextureView，与本视图同挂 paneView。
+    // bgVideoArmed=true 表示视频层已接管背景：本视图不再自绘静态底图 scene_bg*.jpg，intro 期间视频层透明度跟 wv 同步淡入。
+    private View bgVideoView = null;
+    private boolean bgVideoArmed = false;
     private int downTarget = T_NONE, pressedTarget = T_NONE;
     private int downSlot = -1, pressedSlot = -1, downCat = -1;
     private float downXD = 0f, downYD = 0f;
@@ -319,13 +327,14 @@ public class MoonTrackView extends FrameLayout {
     /** 搜索输入框定位：每套版式的设计坐标 × k 换算成 LayoutParams（只在几何变化时 setLayoutParams） */
     private void placeSearchBox() {
         if (searchBox == null) return;
-        searchBox.setTextSize(TypedValue.COMPLEX_UNIT_PX, 46f * k);
-        float lx = land ? 260f : 210f;
+        searchBox.setTextSize(TypedValue.COMPLEX_UNIT_PX, 46f * tsf * k);
+        float lx = land ? 260f : (phone ? 190f : 210f);
         float rx = land ? 2240f : 1330f;
+        float st = tsf;
         int left = Math.round(lx * k);
-        int top = Math.round((topCy - 58f) * k);
+        int top = Math.round((topCy - 58f * st) * k);
         int w = Math.round((rx - lx) * k);
-        int h = Math.round(120f * k);
+        int h = Math.round(120f * st * k);
         ViewGroup.LayoutParams raw = searchBox.getLayoutParams();
         if (!(raw instanceof FrameLayout.LayoutParams)) return;
         FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) raw;
@@ -1037,7 +1046,7 @@ public class MoonTrackView extends FrameLayout {
         searchPage = 0;
         if (searchBox != null) {
             searchBox.setVisibility(VISIBLE);
-            searchBox.setTextSize(TypedValue.COMPLEX_UNIT_PX, 46f * k);
+            searchBox.setTextSize(TypedValue.COMPLEX_UNIT_PX, 46f * tsf * k);
         }
         requestLayout();
         restartAnim();
@@ -1125,6 +1134,7 @@ public class MoonTrackView extends FrameLayout {
     public void beginIntro(float t0) {
         introMode = true;
         introT = t0;
+        syncVideoIntroAlpha();
         resetTouch();
         removeCallbacks(longPressRun);
         removeCallbacks(frameRun);
@@ -1135,6 +1145,7 @@ public class MoonTrackView extends FrameLayout {
     public void setIntroTime(float t) {
         if (!introMode) return;
         introT = t;
+        syncVideoIntroAlpha();
         invalidate();
     }
 
@@ -1148,6 +1159,37 @@ public class MoonTrackView extends FrameLayout {
     }
 
     public boolean isIntroMode() { return introMode; }
+
+    // ===================== 全部应用页动态壁纸（底层视频） =====================
+    /** 挂接下层视频层（MoonVideoBg，paneView 的第一个子节点，位于本视图之下） */
+    public void attachVideoLayer(View v) { bgVideoView = v; }
+
+    /**
+     * 视频层是否已接管背景：解码启动成功后由 MainActivity 置 true；释放 / 失败置 false → 回落静态底图 scene_bg*.jpg。
+     * 过渡期间（introMode）透明度跟底图淡入曲线 wv 同步，返回/进入都是同一时间轴原路倒放，无跳变。
+     */
+    public void setVideoBackdrop(boolean on) {
+        bgVideoArmed = on;
+        if (bgVideoView != null) {
+            if (on) {
+                bgVideoView.setVisibility(View.VISIBLE);
+                bgVideoView.setAlpha(introMode ? introWv() : 1f);
+            } else {
+                bgVideoView.setAlpha(0f);
+                bgVideoView.setVisibility(View.INVISIBLE);
+            }
+        }
+        invalidate();
+    }
+
+    public boolean isVideoBackdrop() { return bgVideoArmed; }
+
+    /** 过渡里底图淡入系数（1.02–1.52s 0→1）：静态底图与视频层共用 */
+    private float introWv() { return easeOut(clamp((introT - 1.02f) / 0.50f, 0f, 1f)); }
+
+    private void syncVideoIntroAlpha() {
+        if (bgVideoView != null && bgVideoArmed) bgVideoView.setAlpha(introWv());
+    }
 
     /** 供过渡层取当前页拱形落位点（px，含 intro 整页缩放），返回节点数 */
     public int introNodes(float[] out) {
@@ -1185,6 +1227,8 @@ public class MoonTrackView extends FrameLayout {
 
     private void updateGeometry(int w, int h) {
         land = w > h;
+        phone = !land && (w / (float) Math.max(1, h)) < 0.58f;
+        tsf = phone ? 1.38f : 1f;
         k = land ? w / 2560f : w / 1600f;
         Wd = land ? 2560f : 1600f;
         Hd = h / k;
@@ -1205,6 +1249,18 @@ public class MoonTrackView extends FrameLayout {
             clusterCx = 352f; clusterCy = 700f;
             bgTop = 0f; bgLeft = 0f; bgScale = 1f;
             scrimTopBot = 620f; scrimBotTop = 1740f;
+            if (phone) {
+                // 手机竖屏专属版式：同一套 1600 设计坐标缩到手机宽后，图标尺寸合适但字只有 6~7sp；
+                // 这里单独放大顶栏 / 图标名 / 页码 / 分类 / 字母轨字号与图标半径，并拉长字母轨占满可用高度，
+                // 平板竖屏（1600×2560 比例 0.625）和横屏不进这个分支，保持原版式。
+                brandCresX = 100f; brandTextX = 142f; iconR = 30f;
+                searchCx = 1410f; setCx = 1522f;
+                railCx = 1536f;
+                railTop = topCy + 190f;
+                railBottom = tabsY - 190f;
+                railStep = (railBottom - railTop) / (RAIL_BASE.length() - 1);
+                subY = 2002f;
+            }
         } else {
             // 横屏（2560 设计宽，Hd 随屏比 ≈1600）：
             // 底图按 2560 宽整幅铺满（不裁画面），比底图多出的高度（1234 之外）留在顶部做延展夜空；
@@ -1435,8 +1491,9 @@ public class MoonTrackView extends FrameLayout {
         drawBackground(canvas, w, h, 1f);
     }
 
-    /** alphaMul：整幅底图淡入系数（0..1，切页过渡 intro 用） */
+    /** alphaMul：整幅底图淡入系数（0..1，切页过渡 intro 用）；视频层接管背景时底图由下层 TextureView 画，这里直接跳过 */
     private void drawBackground(Canvas canvas, int w, int h, float alphaMul) {
+        if (bgVideoArmed) return;
         Bitmap bg = bgBitmap();
         if (bg == null) {
             canvas.drawColor(withAlpha(0xFF070C24, Math.round(255f * alphaMul)));
@@ -1657,18 +1714,19 @@ public class MoonTrackView extends FrameLayout {
         if (la <= 0.003f) return;
         String label = e.app.label == null ? "" : e.app.label;
         if (label.isEmpty()) return;
-        float ls = sel ? (land ? 44f : 46f) : 30f;
+        float ls = sel ? (land ? 44f : 46f * tsf) : 30f * tsf;
         textPaint.setTypeface(sel ? serifBold : serif);
         textPaint.setTextAlign(Paint.Align.CENTER);
         textPaint.setColor(sel ? withAlpha(0xFFFFFFFF, (int) (255 * la))
                 : withAlpha(0xFFE6EEFF, (int) (238 * la)));
-        float maxW = land ? 230f : 216f;
-        while (ls > 18f) {
+        float maxW = land ? 230f : (phone ? (sel ? 196f : 176f) : 216f);
+        float minLs = 18f * tsf;
+        while (ls > minLs) {
             textPaint.setTextSize(ls);
             if (textPaint.measureText(label) <= maxW) break;
             ls -= 2f;
         }
-        float ly = cy + R + (sel ? (land ? 52f : 62f) : (land ? 40f : 50f)) + introLabelDy;
+        float ly = cy + R + (sel ? (land ? 52f : 62f) : (land ? 40f : 50f)) * tsf + introLabelDy;
         textPaint.setShadowLayer(9f, 0f, 3f, withAlpha(0xE0050A1E, (int) (225 * la)));
         canvas.drawText(label, cx, ly, textPaint);
         textPaint.clearShadowLayer();
@@ -1684,7 +1742,7 @@ public class MoonTrackView extends FrameLayout {
             stroke.setStyle(Paint.Style.STROKE);
             stroke.setStrokeWidth(1.6f);
             stroke.setColor(0x66B8CEFF);
-            canvas.drawLine(land ? 260f : 210f, topCy + 66f, land ? 2240f : 1330f, topCy + 66f, stroke);
+            canvas.drawLine(land ? 260f : 210f, topCy + 66f * tsf, land ? 2240f : 1330f, topCy + 66f * tsf, stroke);
             if (query != null && !query.isEmpty()) {
                 drawClearIcon(canvas, land ? 2286f : 1392f, topCy, iconR * 0.86f);
             }
@@ -1692,13 +1750,13 @@ public class MoonTrackView extends FrameLayout {
             // 月牙 + 「全部应用」：无圆盘、无胶囊（v1.5 极简）
             drawCrescent(canvas, brandCresX, topCy, iconR * 1.02f, brandColor);
             textPaint.setTypeface(serif);
-            textPaint.setTextSize(50f);
+            textPaint.setTextSize(50f * tsf);
             textPaint.setColor(brandColor);
             textPaint.setTextAlign(Paint.Align.LEFT);
             textPaint.setLetterSpacing(0.06f);
             Paint.FontMetrics fm = textPaint.getFontMetrics();
             float base = topCy - (fm.ascent + fm.descent) / 2f;
-            drawTracked(canvas, "全部应用", brandTextX, base, textPaint, 3f, withAlpha(0xE0050A1E, 200));
+            drawTracked(canvas, "全部应用", brandTextX, base, textPaint, 3f * tsf, withAlpha(0xE0050A1E, 200));
             textPaint.setLetterSpacing(0f);
         }
         // 搜索 / 设置 两枚线描图标
@@ -1717,7 +1775,7 @@ public class MoonTrackView extends FrameLayout {
         int m = pageItemCount();
         if (list.isEmpty()) {
             textPaint.setTypeface(serif);
-            textPaint.setTextSize(land ? 56f : 56f);
+            textPaint.setTextSize(land ? 56f : 56f * tsf);
             textPaint.setTextAlign(Paint.Align.CENTER);
             textPaint.setColor(withAlpha(0xFFB8CCF2, 190));
             String s = searchMode ? (query.isEmpty() ? "" : "未找到应用") : "此分类暂无应用";
@@ -1751,7 +1809,7 @@ public class MoonTrackView extends FrameLayout {
         int rank = getPage() * PAGE + 1;
         String sub = String.format(Locale.ROOT, "%02d / %02d", rank, total);
         textPaint.setTypeface(sans);
-        textPaint.setTextSize(land ? 26f : 30f);
+        textPaint.setTextSize(land ? 26f : 30f * tsf);
         textPaint.setColor(withAlpha(0xB8C6E6, (int) (200 * baseAlpha)));
         textPaint.setLetterSpacing(0.28f);
         canvas.drawText(sub, cx + 4.5f, subY, textPaint);
@@ -1761,16 +1819,16 @@ public class MoonTrackView extends FrameLayout {
         if (pageCount() > 1) {
             boolean canPrev = getPage() > 0, canNext = getPage() < pageCount() - 1;
             float cy2 = titleY - ts * 0.32f;
-            drawChevron(canvas, cx - (land ? 740f : 620f), cy2, land ? 26f : 30f, -1,
+            drawChevron(canvas, cx - (land ? 740f : 620f), cy2, (land ? 26f : 30f) * tsf, -1,
                     canPrev ? 0xCCDCE8FF : 0x3390A8D8);
-            drawChevron(canvas, cx + (land ? 740f : 620f), cy2, land ? 26f : 30f, 1,
+            drawChevron(canvas, cx + (land ? 740f : 620f), cy2, (land ? 26f : 30f) * tsf, 1,
                     canNext ? 0xCCDCE8FF : 0x3390A8D8);
         }
     }
 
     private void drawChevron(Canvas canvas, float x, float y, float h, int dir, int color) {
         stroke.setStyle(Paint.Style.STROKE);
-        stroke.setStrokeWidth(land ? 3.6f : 4f);
+        stroke.setStrokeWidth(land ? 3.6f : 4f * tsf);
         stroke.setStrokeCap(Paint.Cap.ROUND);
         stroke.setStrokeJoin(Paint.Join.ROUND);
         stroke.setColor(color);
@@ -1783,8 +1841,8 @@ public class MoonTrackView extends FrameLayout {
 
     private void drawTabs(Canvas canvas) {
         int cx0 = land ? 1280 : 800;
-        float gap = land ? 230f : 186f;
-        float size = 44f;
+        float gap = land ? 230f : (phone ? 202f : 186f);
+        float size = 44f * tsf;
         for (int i = 0; i < 5; i++) {
             boolean active = !searchMode && activeCategory == i;
             float cx = cx0 + (i - 2) * gap;
@@ -1801,8 +1859,8 @@ public class MoonTrackView extends FrameLayout {
             if (active) {
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(0xFFFFFFFF);
-                float hw = 26f;
-                canvas.drawRoundRect(cx - hw, tabsY + 16f, cx + hw, tabsY + 22f, 3f, 3f, paint);
+                float hw = 26f * tsf;
+                canvas.drawRoundRect(cx - hw, tabsY + 16f * tsf, cx + hw, tabsY + 22f * tsf, 3f, 3f, paint);
             }
         }
         textPaint.setLetterSpacing(0f);
@@ -1820,15 +1878,15 @@ public class MoonTrackView extends FrameLayout {
             textPaint.setTextAlign(Paint.Align.CENTER);
             if (active) {
                 textPaint.setTypeface(sansMed);
-                textPaint.setTextSize(31f);
+                textPaint.setTextSize(31f * tsf);
                 textPaint.setColor(0xFFFFFFFF);
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(0xFFFFFFFF);
-                float dashR = railCx - (land ? 38f : 34f), dashL = railCx - (land ? 70f : 60f);
-                canvas.drawRoundRect(dashL, cy - 1.6f, dashR, cy + 1.6f, 1.6f, 1.6f, paint);
+                float dashR = railCx - (land ? 38f : 34f * tsf), dashL = railCx - (land ? 70f : 60f * tsf);
+                canvas.drawRoundRect(dashL, cy - 1.6f * tsf, dashR, cy + 1.6f * tsf, 1.6f * tsf, 1.6f * tsf, paint);
             } else {
                 textPaint.setTypeface(sans);
-                textPaint.setTextSize(27f);
+                textPaint.setTextSize(27f * tsf);
                 textPaint.setColor(gi >= 0 ? withAlpha(0xFFCADAF8, 175) : withAlpha(0xFF8AA2D8, 70));
             }
             Paint.FontMetrics fm = textPaint.getFontMetrics();
@@ -1856,7 +1914,7 @@ public class MoonTrackView extends FrameLayout {
     private void drawIntro(Canvas canvas, int w, int h, float ts) {
         final float t = introT;
         final float S = nodeR / 74f;
-        final float wv = easeOut(clamp((t - 1.02f) / 0.50f, 0f, 1f));
+        final float wv = introWv();
         final float sa = introPageScale();
 
         if (wv > 0.003f) {
@@ -1954,15 +2012,15 @@ public class MoonTrackView extends FrameLayout {
             textPaint.setTextAlign(Paint.Align.CENTER);
             if (active) {
                 textPaint.setTypeface(sansMed);
-                textPaint.setTextSize(31f);
+                textPaint.setTextSize(31f * tsf);
                 textPaint.setColor(withAlpha(0xFFFFFFFF, Math.round(255f * a)));
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(withAlpha(0xFFFFFFFF, Math.round(255f * a)));
-                float dashR = railCx - (land ? 38f : 34f), dashL = railCx - (land ? 70f : 60f);
-                canvas.drawRoundRect(dashL, cy - 1.6f, dashR, cy + 1.6f, 1.6f, 1.6f, paint);
+                float dashR = railCx - (land ? 38f : 34f * tsf), dashL = railCx - (land ? 70f : 60f * tsf);
+                canvas.drawRoundRect(dashL, cy - 1.6f * tsf, dashR, cy + 1.6f * tsf, 1.6f * tsf, 1.6f * tsf, paint);
             } else {
                 textPaint.setTypeface(sans);
-                textPaint.setTextSize(27f);
+                textPaint.setTextSize(27f * tsf);
                 textPaint.setColor(gi >= 0 ? withAlpha(0xFFCADAF8, Math.round(175f * a))
                         : withAlpha(0xFF8AA2D8, Math.round(70f * a)));
             }
@@ -2009,7 +2067,7 @@ public class MoonTrackView extends FrameLayout {
             int rank = getPage() * PAGE + 1;
             String sub = String.format(Locale.ROOT, "%02d / %02d", rank, total);
             textPaint.setTypeface(sans);
-            textPaint.setTextSize(land ? 26f : 30f);
+            textPaint.setTextSize(land ? 26f : 30f * tsf);
             textPaint.setColor(withAlpha(0xB8C6E6, Math.round(200f * aP)));
             textPaint.setLetterSpacing(0.28f);
             canvas.drawText(sub, cx + 4.5f, subY + dy, textPaint);
@@ -2019,17 +2077,17 @@ public class MoonTrackView extends FrameLayout {
         if (aT > 0.003f && pageCount() > 1) {
             boolean canPrev = getPage() > 0, canNext = getPage() < pageCount() - 1;
             float cy2 = titleY - ts * 0.32f + dyT;
-            drawChevron(canvas, cx - (land ? 740f : 620f), cy2, land ? 26f : 30f, -1,
+            drawChevron(canvas, cx - (land ? 740f : 620f), cy2, (land ? 26f : 30f) * tsf, -1,
                     withAlpha(0xDCE8FF, Math.round((canPrev ? 0xCC : 0x33) * aT)));
-            drawChevron(canvas, cx + (land ? 740f : 620f), cy2, land ? 26f : 30f, 1,
+            drawChevron(canvas, cx + (land ? 740f : 620f), cy2, (land ? 26f : 30f) * tsf, 1,
                     withAlpha(0xDCE8FF, Math.round((canNext ? 0xCC : 0x33) * aT)));
         }
     }
 
     private void drawTabsIntro(Canvas canvas, float t) {
         int cx0 = land ? 1280 : 800;
-        float gap = land ? 230f : 186f;
-        float size = 44f;
+        float gap = land ? 230f : (phone ? 202f : 186f);
+        float size = 44f * tsf;
         float S = nodeR / 74f;
         for (int i = 0; i < 5; i++) {
             float a = easeOut(clamp((t - (2.12f + 0.028f * i)) / 0.30f, 0f, 1f));
@@ -2049,8 +2107,8 @@ public class MoonTrackView extends FrameLayout {
             if (active) {
                 paint.setStyle(Paint.Style.FILL);
                 paint.setColor(withAlpha(0xFFFFFFFF, Math.round(255f * a)));
-                float hw = 26f;
-                canvas.drawRoundRect(cx - hw, tabsY + dy + 16f, cx + hw, tabsY + dy + 22f, 3f, 3f, paint);
+                float hw = 26f * tsf;
+                canvas.drawRoundRect(cx - hw, tabsY + dy + 16f * tsf, cx + hw, tabsY + dy + 22f * tsf, 3f, 3f, paint);
             }
         }
         textPaint.setLetterSpacing(0f);
@@ -2331,7 +2389,7 @@ public class MoonTrackView extends FrameLayout {
         if (hitSlot(x, y) >= 0) return T_NODE;
         // 字母轨
         if (!searchMode && activeCategory == CAT_ALL && !groups.isEmpty()) {
-            if (x >= railCx - 64f && x <= (land ? 2560f : 1600f)
+            if (x >= railCx - (phone ? 96f : 64f) && x <= (land ? 2560f : 1600f)
                     && y >= railTop - 26f && y <= railBottom + 26f) return T_RAIL;
         }
         return T_NONE;
@@ -2345,15 +2403,15 @@ public class MoonTrackView extends FrameLayout {
             float sx = slotX(slot), sy = slotY(slot);
             if (dist(x, y, sx, sy) <= hitR) return slot;
             // 标签区域也属于该节点
-            if (Math.abs(x - sx) <= nodeR + 20f && y > sy + nodeR * 0.4f && y <= sy + nodeR + 84f) return slot;
+            if (Math.abs(x - sx) <= nodeR + 20f && y > sy + nodeR * 0.4f && y <= sy + nodeR + 84f * tsf) return slot;
         }
         return -1;
     }
 
     private int hitCategory(float x, float y) {
-        if (Math.abs(y - (tabsY - 14f)) > 76f) return -1;
+        if (Math.abs(y - (tabsY - 14f * tsf)) > 76f * tsf) return -1;
         int cx0 = land ? 1280 : 800;
-        float gap = land ? 230f : 186f;
+        float gap = land ? 230f : (phone ? 202f : 186f);
         for (int i = 0; i < 5; i++) {
             float cx = cx0 + (i - 2) * gap;
             if (Math.abs(x - cx) <= gap * 0.48f) return i;

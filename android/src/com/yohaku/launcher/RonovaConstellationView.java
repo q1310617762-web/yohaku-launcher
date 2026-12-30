@@ -802,6 +802,15 @@ public class RonovaConstellationView extends FrameLayout {
         posCount[e] = n;
         posWU[e] = wU;
         posHU[e] = hU;
+        // 空元素（掉到这个元素下的应用为 0，或还没分配应用）：不排星点。
+        // 必须在 presetFits 之前返回——手机窄星域放不下预置星座模板时 presetFits 会返回 false，
+        // 旧代码随即把 n=0 交给 layoutAdaptive，cells=cols*rows=0，在 `% cells` 处除零崩溃。
+        if (n <= 0) {
+            posNorm[e] = new float[0][2];
+            elemScale[e] = 1f;
+            elemLabelCap[e] = 0;
+            return;
+        }
         if (n <= SLOT_NORM[e].length && presetFits(e, wU, hU)) {
             posNorm[e] = SLOT_NORM[e];
             elemScale[e] = 1f;
@@ -817,14 +826,15 @@ public class RonovaConstellationView extends FrameLayout {
      */
     private boolean presetFits(int e, float wU, float hU) {
         float[][] p = SLOT_NORM[e];
-        float minGap = 74f;      // 图标宽 52u + 间距 22u
+        float minGap = compact ? 86f : 74f;      // 图标宽 52u + 间距 22u（手机紧凑档星名更大，再多留一点）
+        float nameGap = compact ? 78f : 62f;
         for (int i = 0; i < p.length; i++) {
             for (int j = i + 1; j < p.length; j++) {
                 float dx = (p[i][0] - p[j][0]) * wU;
                 float dy = (p[i][1] - p[j][1]) * hU;
                 if ((float) Math.sqrt(dx * dx + dy * dy) < minGap) return false;
                 // 同一水平带内两颗星：横向至少隔开星名宽度，避免星名压到邻星图标
-                if (Math.abs(dy) < 30f && Math.abs(dx) < 62f) return false;
+                if (Math.abs(dy) < 30f && Math.abs(dx) < nameGap) return false;
             }
         }
         return true;
@@ -841,6 +851,12 @@ public class RonovaConstellationView extends FrameLayout {
      * 结果按当前星域归一化，屏宽 / 键盘态变化时重排。
      */
     private void layoutAdaptive(int e, int n, float wU, float hU) {
+        if (n <= 0) {
+            posNorm[e] = new float[0][2];
+            elemScale[e] = 1f;
+            elemLabelCap[e] = 0;
+            return;
+        }
         float gap = 4f;
         int cols = (int) Math.ceil(Math.sqrt((double) n * wU / Math.max(1f, hU)));
         cols = Math.max(1, Math.min(n, cols));
@@ -861,7 +877,8 @@ public class RonovaConstellationView extends FrameLayout {
         float jx = 0.34f * Math.max(0f, cellW - (iconW + 10f * s) - gap);
         float jy = 0.34f * Math.max(0f, cellH - 71f * s - gap);
         float minDist = Math.max(1f, cellW - 2f * jx);
-        int cap = (int) Math.floor((minDist - gap) / (10f * s));
+        float charU = compact ? 12.5f : 10f;
+        int cap = (int) Math.floor((minDist - gap) / (charU * s));
         cap = Math.max(3, Math.min(9, cap));
         float[][] out = new float[n][2];
         for (int k = 0; k < n; k++) {
@@ -1549,8 +1566,9 @@ public class RonovaConstellationView extends FrameLayout {
             cap = elemLabelCap[elemIdx];
         }
         String label = cap > 0 ? shortLabelCap(a, cap) : shortLabel(a);
-        float nameF = scale < 1f ? Math.max(0.76f, scale) : 1f;
-        setNameText(ptN, 0xFFE6DAD4, U((gridActive() ? 10f : (label.length() > 5 ? 9f : 10f))) * nameF, SANS);
+        float nameF = scale < 1f ? Math.max(0.72f, scale) : 1f;
+        float nameU = gridActive() ? 10f : (compact ? 12.5f : (label.length() > 5 ? 9f : 10f));
+        setNameText(ptN, 0xFFE6DAD4, U(nameU) * nameF, SANS);
         ptN.setAlpha(Math.round(235 * eff));
         ptN.setTextAlign(Paint.Align.CENTER);
         c.drawText(label, px, py + half + U(16) * scale, ptN);

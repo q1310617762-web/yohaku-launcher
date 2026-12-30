@@ -115,12 +115,15 @@ public class MainActivity extends Activity {
     private View ronovaBase;
     /** 像素皮肤：顶部 HUD 时间条 / 底部版本条 */
     private TextView hudTop, hudBottom;
-    // ===== 新手引导 =====
+    // ===== 首启欢迎页 / 皮肤专属新手引导 =====
     private FrameLayout guideOverlay;
     private int guidePage = 0;
     private TextView guideStep, guideTitle, guideBody, guideSkip, guideNext;
-    private LinearLayout guideDots;
-    private View guideArtTiles, guideArtGestures, guideArtPerms;
+    private LinearLayout guideDots, guideBullets;
+    private String guideSkin = "";
+    private String[][] guidePagesData;
+    private int gAccent, gOnAccent, gTitleColor, gBodyColor, gBulletColor, gMutedColor, gCardBg, gCardLine, gDotColor, gSkipColor;
+    private int gCorner;
     // ===== 主界面新手教程 =====
     private FrameLayout tutOverlay;
     private TutorialSpotlight tutSpot;
@@ -316,6 +319,7 @@ public class MainActivity extends Activity {
             } else {
                 if (appPane != null) appPane.setVisibility(View.INVISIBLE);
             }
+            updateMoonAppsVideo();   // 返回桌面过渡结束：释放动态壁纸解码器（进应用页方向则保持播放）
         }
     };
     /** 空月皮肤：进应用页的包扫描延后到过渡结束再跑，避免切页首帧卡顿 */
@@ -331,6 +335,7 @@ public class MainActivity extends Activity {
     };
     private RonovaConstellationView ronovaApps;   // 若娜瓦皮肤「全部应用 · 命之座」整页自绘视图
     private MoonTrackView moonApps;              // 空月之歌皮肤「全部应用 · 星轨过境」整页自绘视图
+    private MoonVideoBg moonVideo;               // 空月之歌皮肤「全部应用」动态壁纸层（录屏处理后的循环视频，垫在 moonApps 之下）
     private final HashMap<String, Integer> ronovaElemOverride = new HashMap<>(); // 拖星改属覆盖表 pkg→元素
     private android.animation.ValueAnimator editShakeAnim;   // 进入编辑态的抖动动画（1 秒后自动停）
 
@@ -694,6 +699,13 @@ public class MainActivity extends Activity {
         } else {
             specs = perCols.isEmpty() ? PinnedStore.load(this) : perCols;
         }
+        // 全新安装（或旧版本只自动补过 AI 磁贴）时，PinnedStore 里没有任何布局；
+        // 必须在 ensureAiTileSeeded() 往空桌面塞 AI 磁贴之前先铺默认布局，否则会被误判成「已有磁贴」。
+        SharedPreferences layoutState = getSharedPreferences("yohaku_layout_state", MODE_PRIVATE);
+        boolean userCleared = layoutState.getBoolean("cleared", false);
+        if (specs.isEmpty() && !userCleared) {
+            specs = generateDefaultSpecs(getResources().getDisplayMetrics().heightPixels);
+        }
         fitSpecsToCols(specs);
         PinnedStore.save(this, specs);
         sanitizeSpecs();
@@ -703,11 +715,14 @@ public class MainActivity extends Activity {
         android.util.Log.i("YohakuWidget", "game back widgets paired=" + paired);
         cleanupOrphanWidgets();
         if (dbgBool("yohaku_dump_layouts", false)) dumpLayouts();
-        // 自愈：只剩时钟/电量的空桌面（非用户主动清空）恢复默认布局，避免异常状态下白板
-        SharedPreferences layoutState = getSharedPreferences("yohaku_layout_state", MODE_PRIVATE);
-        if (!specs.isEmpty() && !hasAppTiles(specs)
-                && !layoutState.getBoolean("cleared", false)) {
+        // 自愈：只剩时钟/电量/AI 的空桌面（非用户主动清空）恢复默认布局，避免异常状态下白板
+        if (!userCleared && !hasAppTiles(specs)) {
+            boolean hadAi = hasSpec(TileSpec.AI_ID);
             specs = generateDefaultSpecs(getResources().getDisplayMetrics().heightPixels);
+            if (hadAi && !hasSpec(TileSpec.AI_ID)) {
+                int[] slot = findFreeSlot(specs, 2, 4, COLS);
+                specs.add(new TileSpec(TileSpec.AI_ID, 2, 4, slot[0], slot[1]));
+            }
             ensureGameWidgetBacks(false);
             PinnedStore.save(this, specs);
         }
@@ -1353,6 +1368,8 @@ public class MainActivity extends Activity {
                     refreshWeatherTile();
                 }));
             }
+        } else if (requestCode == REQ_ZZZ_CAL) {
+            zzzPushCalendar();   // CH.04 日程：授权结果回来 → 重新读今日日程推给页面（拒绝则页面显示空态 + 授权按钮）
         } else if (requestCode == AiLive2DView.REQ_AUDIO) {
             boolean granted = grantResults != null && grantResults.length > 0
                     && grantResults[0] == PackageManager.PERMISSION_GRANTED;
@@ -1379,6 +1396,7 @@ public class MainActivity extends Activity {
         // 窗口每次回到前台都重新声明一次，避免系统把显示模式切回 120Hz。
         if (refresh60On) applyWindowRefresh60(true, false);
         updateClock();
+        if (zzzSkin) zzzPushCalendar();   // CH.04 日程：从系统日历新建页返回 / 回桌面时刷新今日日程
         refreshVpnTiles();
         autoRefreshSubscriptionIfDue();
         checkRole();
@@ -1424,6 +1442,7 @@ public class MainActivity extends Activity {
         if (zzzView != null) {
             zzzPushSnapshots();
             zzzView.onHostResume();
+            zzzNewsTick();   // 回到桌面：过期的快讯立刻补一次（TTL 10 分钟，未过期不发请求）
         }
         // 余白投送：没给「显示在其他应用上层」时首次回桌面自动跳一次授权页；
         // 从系统授权页返回后，设置页里的投送开关/权限状态要跟着刷新
@@ -1455,6 +1474,7 @@ public class MainActivity extends Activity {
         if (zzzView != null) zzzView.onHostPause();
         // 空月之歌：离开桌面（拉起别的应用等）停掉投送星轨特效（同绝区零 setHostActive(false)）
         if (moonDesk != null) moonDesk.hideDropFx();
+        if (moonVideo != null) moonVideo.setActive(false);   // 进后台停掉全部应用页动态壁纸解码（并回落静态底图）
         // 离开桌面就把 60Hz 窗口请求释放，让系统/下一个应用按自己的策略走。
         if (refresh60On) applyWindowRefresh60(false, false);
     }
@@ -2186,36 +2206,84 @@ public class MainActivity extends Activity {
         }
         setContentView(root);
         applyInsets();
-        // ZZZ 皮肤自带引导，不走原生的磁贴新手引导/教程（否则会盖在新艾利都终端上面）
-        if (!zzzSkin) root.post(this::maybeShowGuide);
+        // 首启欢迎页（四套皮肤选择）与各皮肤专属新手引导统一由 maybeShowGuide 调度
+        root.post(this::maybeShowGuide);
     }
 
     // ================= 新手引导 =================
 
     private static final String PREF_GUIDE = "yohaku_guide";
 
-    private void maybeShowGuide() {
+private void maybeShowGuide() {
         if (dbgBool("yohaku_preview_default", false)) {
             root.post(this::showDefaultPreview);
             return;
         }
         if (dbgBool("yohaku_show_guide", false)) {
-            showGuide();
+            showWelcome();
             return;
         }
         SharedPreferences p = getSharedPreferences(PREF_GUIDE, MODE_PRIVATE);
-        if (!p.getBoolean("done", false)) showGuide();
-        else maybeShowTutorial();
+        if (p.getBoolean("pending_skin_guide", false)) {
+            p.edit().putBoolean("pending_skin_guide", false).commit();
+            showSkinGuide(Settings.skin(this));
+            return;
+        }
+        if (!p.getBoolean("done", false)) {
+            if (p.getBoolean("welcome_done", false)) showSkinGuide(Settings.skin(this));
+            else showWelcome();
+            return;
+        }
+        // 空月之歌 / 新艾利都终端没有磁贴，不再套用磁贴聚光灯教程
+        if (!zzzSkin && !moonSkin) maybeShowTutorial();
     }
 
-    private void showGuide() {
+    private void attachGuideOverlay(FrameLayout overlay) {
+        overlay.setOnApplyWindowInsetsListener((v, insets) -> {
+            Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
+            v.setPadding(0, bars.top + dp(6), 0, tutorialSafeBottom(bars.bottom) + dp(4));
+            return insets;
+        });
+        guideOverlay = overlay;
+        root.addView(overlay, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        WindowInsets wi = root.getRootWindowInsets();
+        if (wi != null) {
+            Insets bars = wi.getInsets(WindowInsets.Type.systemBars());
+            overlay.setPadding(0, bars.top + dp(6), 0, tutorialSafeBottom(bars.bottom) + dp(4));
+        }
+        root.requestApplyInsets();
+    }
+
+    /**
+     * 平板 / 桌面模式下系统任务栏会占住屏幕底部一条很宽的触控区域。
+     * 引导底部按钮统一留出安全区：手机按系统栏 inset 收起，平板至少留 160dp。
+     */
+    private int tutorialSafeBottom(int systemBottom) {
+        int bottom = systemBottom;
+        android.content.res.Configuration c = getResources().getConfiguration();
+        // 仅平板 / 桌面模式留 160dp（任务栏在底部）；折叠屏展开 2200×2480（704×794dp）不是桌面，
+        // 不能误加 160dp 把欢迎页/引导按钮顶到屏幕中段。
+        boolean tabletLike = c.smallestScreenWidthDp >= 480
+                && (c.screenWidthDp >= 1000 || c.screenHeightDp >= 1000);
+        if (tabletLike) {
+            bottom = Math.max(bottom, dp(160));
+        }
+        return bottom;
+    }
+
+    /** 首启欢迎页：四套皮肤缩略图 + 名称，点选即切换皮肤并进入该皮肤的专属引导。 */
+    private void showWelcome() {
         if (guideOverlay != null) return;
         stopIdleFx();
-        guidePage = 0;
+        guideSkin = "";
+        guidePagesData = null;
+        guideDots = null;
+        guideBullets = null;
 
         FrameLayout overlay = new FrameLayout(this);
-        if (candySkin) overlay.setBackground(new CandyBackdrop());
-        else overlay.setBackgroundColor(0xFF0B0B0F);
+        overlay.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xFF070B14, 0xFF101B33, 0xFF080D18}));
         overlay.setClickable(true);
         overlay.setFocusable(true);
 
@@ -2223,124 +2291,432 @@ public class MainActivity extends Activity {
         sv.setFillViewport(true);
         sv.setVerticalScrollBarEnabled(false);
         sv.setClipToPadding(false);
-        sv.setPadding(0, 0, 0, dp(78));
         LinearLayout content = new LinearLayout(this);
         content.setOrientation(LinearLayout.VERTICAL);
-        content.setPadding(dp(28), dp(30), dp(28), dp(16));
+        content.setPadding(dp(22), dp(28), dp(22), dp(22));
+
+        TextView brand = new TextView(this);
+        brand.setText("余白 YOHAKU  ·  欢迎");
+        brand.setTextColor(0xFF8FB4FF);
+        brand.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11);
+        brand.setLetterSpacing(0.2f);
+        brand.setTypeface(Typeface.DEFAULT_BOLD);
+        content.addView(brand);
+
+        TextView title = new TextView(this);
+        title.setText("选一套你喜欢的皮肤");
+        title.setTextColor(0xFFFFFFFF);
+        title.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 27);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setLineSpacing(dp(2), 1.1f);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        tlp.topMargin = dp(10);
+        content.addView(title, tlp);
+
+        TextView sub = new TextView(this);
+        sub.setText("四套皮肤共用同一份桌面布局与素材。点一张卡片，就直接切换到那套皮肤，并开始它专属的详细新手引导；之后可在「设置 → 皮肤」随时更换。");
+        sub.setTextColor(0xFFB7C2D8);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
+        sub.setLineSpacing(dp(4), 1.18f);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        slp.topMargin = dp(10);
+        content.addView(sub, slp);
+
+        int screenW = root != null && root.getWidth() > 0
+                ? root.getWidth() : getResources().getDisplayMetrics().widthPixels;
+        int maxGrid = Math.min(screenW - dp(40), dp(560));
+        int gap = dp(12);
+        int cellW = (maxGrid - gap) / 2;
+        int previewH = Math.min(dp(188), Math.round(cellW * 1.16f));
+        if (previewH < dp(120)) previewH = dp(120);
+
+        String[][] skins = {
+                {Settings.SKIN_CANDY, "钴蓝秩序", "默认 · 磁贴桌面"},
+                {Settings.SKIN_RONOVA, "若娜瓦", "赤月 · 命之座星图"},
+                {Settings.SKIN_MOON, "空月之歌", "月落 · 无磁贴桌面"},
+                {Settings.SKIN_ZZZ, "新艾利都终端", "绝区零 · 频道终端"}
+        };
+        LinearLayout grid = new LinearLayout(this);
+        grid.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams glp = new LinearLayout.LayoutParams(
+                maxGrid, ViewGroup.LayoutParams.WRAP_CONTENT);
+        glp.gravity = Gravity.CENTER_HORIZONTAL;
+        glp.topMargin = dp(22);
+        content.addView(grid, glp);
+
+        for (int row = 0; row < 2; row++) {
+            LinearLayout rowView = new LinearLayout(this);
+            rowView.setOrientation(LinearLayout.HORIZONTAL);
+            rowView.setGravity(Gravity.CENTER_HORIZONTAL);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            if (row > 0) rlp.topMargin = gap;
+            grid.addView(rowView, rlp);
+            for (int col = 0; col < 2; col++) {
+                final int idx = row * 2 + col;
+                final String skinKey = skins[idx][0];
+                LinearLayout cell = new LinearLayout(this);
+                cell.setOrientation(LinearLayout.VERTICAL);
+                cell.setGravity(Gravity.CENTER_HORIZONTAL);
+                cell.setClickable(true);
+                cell.setFocusable(true);
+                cell.setContentDescription("选择皮肤：" + skins[idx][1]);
+
+                SkinThumbView thumb = new SkinThumbView(this, skinKey);
+                cell.addView(thumb, new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, previewH));
+                TextView name = new TextView(this);
+                name.setText(skins[idx][1]);
+                name.setTextColor(0xFFFFFFFF);
+                name.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
+                name.setTypeface(Typeface.DEFAULT_BOLD);
+                name.setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                nlp.topMargin = dp(9);
+                cell.addView(name, nlp);
+                TextView desc = new TextView(this);
+                desc.setText(skins[idx][2]);
+                desc.setTextColor(0xFF8B96AD);
+                desc.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11);
+                desc.setGravity(Gravity.CENTER);
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                dlp.topMargin = dp(2);
+                cell.addView(desc, dlp);
+
+                cell.setOnClickListener(v -> selectSkinFromWelcome(skinKey));
+                cell.setOnTouchListener((v, ev) -> {
+                    int a = ev.getActionMasked();
+                    if (a == MotionEvent.ACTION_DOWN) {
+                        v.animate().scaleX(0.97f).scaleY(0.97f)
+                                .setDuration(animOn ? 90 : 1).start();
+                    } else if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                        v.animate().scaleX(1f).scaleY(1f)
+                                .setDuration(animOn ? 150 : 1).start();
+                    }
+                    return false;
+                });
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+                if (col == 1) clp.leftMargin = gap;
+                rowView.addView(cell, clp);
+                if (animOn) {
+                    cell.setAlpha(0f);
+                    cell.setTranslationY(dp(14));
+                    cell.animate().alpha(1f).translationY(0f)
+                            .setStartDelay(50 + idx * 45)
+                            .setDuration(300)
+                            .setInterpolator(new android.view.animation.DecelerateInterpolator())
+                            .start();
+                }
+            }
+        }
+
+        TextView foot = new TextView(this);
+        foot.setText("进入桌面后：设置 → 新手引导 可随时重看这套引导");
+        foot.setTextColor(0xFF74809A);
+        foot.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11);
+        foot.setGravity(Gravity.CENTER);
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        flp.topMargin = dp(20);
+        content.addView(foot, flp);
+
+        sv.addView(content, new ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        overlay.addView(sv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        overlay.setAlpha(0f);
+        attachGuideOverlay(overlay);
+        overlay.animate().alpha(1f).setDuration(animOn ? 260 : 1).start();
+    }
+
+    private void selectSkinFromWelcome(String skin) {
+        SharedPreferences p = getSharedPreferences(PREF_GUIDE, MODE_PRIVATE);
+        p.edit().putBoolean("welcome_done", true).commit();
+        if (skin.equals(Settings.skin(this))) {
+            if (guideOverlay != null) {
+                root.removeView(guideOverlay);
+                guideOverlay = null;
+            }
+            showSkinGuide(skin);
+        } else {
+            p.edit().putBoolean("pending_skin_guide", true).commit();
+            Settings.setSkin(this, skin);
+            recreate();
+        }
+    }
+
+    private String skinLabel(String skin) {
+        if (Settings.SKIN_RONOVA.equals(skin)) return "若娜瓦";
+        if (Settings.SKIN_MOON.equals(skin)) return "空月之歌";
+        if (Settings.SKIN_ZZZ.equals(skin)) return "新艾利都终端";
+        return "钴蓝秩序";
+    }
+
+    /** 每套皮肤按自己的桌面与操作逻辑分别写详细引导；每条 = {标题, 导语, 要点1..N}。 */
+    private String[][] skinGuidePages(String skin) {
+        if (Settings.SKIN_RONOVA.equals(skin)) {
+            return new String[][]{
+                    {"赤月之下的若娜瓦桌面",
+                            "若娜瓦是深黑与赤红交织的皮肤。桌面仍是可自由编排的磁贴网格，与钴蓝秩序共用同一份布局，切换皮肤不会丢磁贴。",
+                            "首次进入若娜瓦会自动补一个 2×4 竖版短片磁贴（内置短片循环播放），可拖动换位。",
+                            "点按磁贴打开应用；时钟、天气、日历等大磁贴闲置时会自动翻面显示背面信息。",
+                            "应用、图片、视频与小组件都能钉成任意大小；长按磁贴改尺寸 / 翻面 / 锁定 / 移除。",
+                            "长按桌面空白处或进星图点右上角「设置」，可切换皮肤、壁纸、权限与省电。"},
+                    {"桌面手势与编辑",
+                            "若娜瓦桌面的手势与磁贴桌面一致；区别在全部应用页换成「命之座 · 七元素星图」，横滑用于切换元素星图。",
+                            "在桌面左滑进入命之座星图，右滑回到磁贴桌面。",
+                            "双指捏合进入编辑：拖动换位、拖动边角改尺寸；顶部编辑栏点磁贴展开，拖动时自动收起、松手展开。",
+                            "编辑栏可点「收起」或拖动右下悬浮球；长按磁贴出菜单，长按空白打开设置。",
+                            "进入星图后，左右横滑是切换七元素星图，返回桌面请点左上返回箭头或系统返回键。"},
+                    {"命之座 · 七元素星图",
+                            "全部应用页是一张按火、水、风、雷、草、冰、岩七元素排布的星图：每个星点代表一个应用，底部是七枚元素印。",
+                            "点星点直接启动应用；点底部元素印或左右横滑切换七元素星图。",
+                            "顶部「唤名」搜索框支持按应用名、拼音或元素名称查找；右上角「设置」进入余白设置。",
+                            "拖星到元素印可把应用改归到其它元素，归属会记住；适合按自己的习惯重新分星域。",
+                            "长按星点进入「缔约」：可多选星点、聚合拖动到元素印，再点「加为磁贴」「卸除」或「取消」。"},
+                    {"壁纸、投送与皮肤",
+                            "若娜瓦的桌面壁纸与全部应用页壁纸各自独立设置，命之座星图会在壁纸上罩一层半透明暗纱，保证星点清晰。",
+                            "背景设置里分别选择「桌面壁纸」或「全部应用页壁纸」：相册图片 / 系统壁纸 / 皮肤默认。",
+                            "相册图片按原比例居中裁切铺满，不会拉伸变形；命之座页同样使用等比铺满的壁纸。",
+                            "余白投送收到图片或文件会自动存到「下载/余白投送」，小浮窗预览；多图以宫格显示，点浮窗进图片编辑，贴边可滑走关闭，5 分钟无操作自动消失。",
+                            "设置里可随时切换四套皮肤；壁纸与布局互不覆盖，换肤不丢当前桌面。"},
+                    {"设置、权限与省电",
+                            "长按桌面空白处，或在命之座星图右上角点「设置」，都能打开余白设置。",
+                            "通知使用权让磁贴显示正在播放的音乐、视频与购物物流；短信 / 相册权限用于读取真实内容。",
+                            "设为默认桌面后按 Home 键返回；华为 / 荣耀等限制第三方桌面的系统，可保留图标从应用列表打开。",
+                            "「跟随系统省电」开启后，系统省电时会自动暂停动画、翻面与轮询，退出省电自动恢复。",
+                            "设置底部「联系我」可复制 QQ、发邮件或打开 GitHub；「新手引导」可随时重看这套引导。"}
+            };
+        }
+        if (Settings.SKIN_MOON.equals(skin)) {
+            return new String[][]{
+                    {"月落桌面 · 无磁贴的星夜",
+                            "空月之歌没有磁贴。整页是自绘的「月落 · 周星座」：大钟、日期、天气、远月电量与小月历都融进夜空。",
+                            "桌面轮播 12 页，每页 = 一个星座 × 角色（哥伦比娅）；默认停在当前 ISO 周对应星座，每周一 00:00 自动换下一座。",
+                            "左右滑跟手翻页、松手吸附；页头显示本周星座与角色名，周刻度标出十二座进度。",
+                            "点右上远月有彩蛋：月晕涟漪、月屑星火、流星雨与轮换台词；空白处长按打开设置。",
+                            "系统「移除动画」或省电模式下，角色退回静态、动效全停、翻页瞬切。"},
+                    {"桌面手势与常用应用",
+                            "月落桌面不摆磁贴，常用应用以星弧与底部泊位呈现；进出全部应用页改为上下滑。",
+                            "星弧 6 个应用 = 近 7 天使用频率 Top 6（竖屏在角色下方星弧，横屏绕角色成椭圆星轨），每周首次算定后锁定整周。",
+                            "点星弧图标直接启动应用；点底部 Dock 泊位启动常驻应用。",
+                            "点底注「上滑 · 全部应用」或向上滑进入全部应用页；在全部应用页下滑空白处（或点返回键）回月落桌面。",
+                            "全部应用页返回键顺序：先收搜索 → 再退分类 → 最后回月落桌面。"},
+                    {"全部应用 · 星轨过境",
+                            "全部应用页是「星轨过境」：月落主视觉夜空之下，一道正拱星轨托住常用应用星点，底部是分类与当前主应用标题。",
+                            "底部中央大标题显示当前最常用应用名与「01 / 06」；星轨最多坐 6 个高频应用，点星点直接启动。",
+                            "长按星点弹出菜单，可选择「添加到桌面」或「卸载」。",
+                            "点底部分类 tab 切换分类；右侧 24 字母轨可点按或拖动快速跳字母。",
+                            "左右滑或点标题两侧 ‹ › 翻页；顶栏放大镜展开搜索，月牙返回，齿轮打开设置。"},
+                    {"壁纸、投送与皮肤",
+                            "空月之歌全部应用页使用「月落」主视觉底图，按 cover 等比铺满并以月核为锚点，手机、平板、横竖屏都会自动重排而不变形。",
+                            "桌面壁纸与全部应用页壁纸分开设置：相册图片 / 系统壁纸 / 皮肤默认；相册图片同样等比居中裁切，不拉伸。",
+                            "投送照片到达时：远月上空播放「延时星轨」，右侧出现「新文件」牌；只做接收特效，不把照片铺成皮肤壁纸。",
+                            "收到文件自动存「下载/余白投送」，浮窗预览、多图宫格、点浮窗编辑、贴边滑走关闭、5 分钟无操作自动消失。",
+                            "设置里可切换四套皮肤；空月之歌的星夜底图与月落桌面会随皮肤自动恢复。"},
+                    {"设置、权限与省电",
+                            "长按月落桌面空白处，或在全部应用页顶栏点齿轮，打开余白设置。",
+                            "通知使用权让磁贴与状态显示正在播放的音乐 / 视频；短信与相册权限用于读取真实内容。",
+                            "设为默认桌面后按 Home 返回；华为 / 荣耀等限制第三方桌面的机型，可保留图标从应用列表打开。",
+                            "省电或系统「移除动画」时，月落角色与星轨动效会暂停，翻页改为瞬切，退出后恢复。",
+                            "设置底部「联系我」可复制 QQ、发邮件或打开 GitHub；「新手引导」可随时重看这套引导。"}
+            };
+        }
+        if (Settings.SKIN_ZZZ.equals(skin)) {
+            return new String[][]{
+                    {"欢迎来到新艾利都终端",
+                            "整屏游戏化皮肤：黑底、橙红海报与纸白档案的双极世界，界面交给 WebView 自绘，横竖屏与折叠屏都会自动重排。",
+                            "主页面有四个频道：CH.01 今日、CH.02 游戏、CH.03 工具 · 档案、CH.04 绳网推送。",
+                            "左右滑动、点右侧方块分页器或底部提示切换频道；每个频道底部都有「上滑 · 全部应用」入口。",
+                            "这是个性皮肤：壁纸固定为皮肤原画，不会被相册图片或投送照片铺成桌面壁纸。",
+                            "整屏元素按游戏界面逻辑操作，点按钮、卡片、立绘都有对应的动作或跳转。"},
+                    {"CH.01 今日 · 常用应用",
+                            "CH.01 是大钟、实时天气、电量、通告条与 6 个常用应用卡的今日桌面。",
+                            "点常用应用卡直接启动；长按任意常用应用卡约 0.5 秒打开更换面板，选中的应用会立即替换该槽位并保存。",
+                            "通告条滚动播报新艾利都快讯；右上角显示电量、温度与日期。",
+                            "收到投送照片会出现「隔空投送 · RECEIVED」收图牌：点整块收图牌进入投送文件管理，点「移除照片」只移除收图牌。",
+                            "投送特效期间天气条有彩虹渐变，右侧空白处显示「新文件」贴纸，关闭弹窗或切走页面才停止。"},
+                    {"CH.02–CH.04 · 游戏 / 工具 / 绳网",
+                            "CH.02 游戏：2×2 游戏封面，按最近启动排序，点封面启动游戏。",
+                            "CH.03 工具 · 档案：4×2 工具格（含「设置」快捷方式）、近 7 天启动统计 TOP5 与柱状图、设备与皮肤卡（电量 / 内存 / 存储 / 分辨率 / 版本）。",
+                            "CH.04 绳网推送：推送（全部 / Fairy精选 / 求助信息，聚合多个新闻来源，点开阅读原文）、情报板（独立绳网帖子 / 求助筛选）、日程（读取系统日历，没有日程就留空，左侧绿色区块中间的「+」可直接添加日程）。",
+                            "收到投送时，CH.02–CH.04 底部「上滑 · 全部应用」栏同样播放彩虹渐变与扫光，右侧显示「新文件」。"},
+                    {"CH.05 · 全部应用（代理人终端）",
+                            "从任意频道底部「上滑 · 全部应用」或向上滑进入 CH.05；左上返回箭头或下滑可回到主页面。",
+                            "左侧是仪玄（墨形影踪）的录屏动态立绘：点立绘或底部「全部 / 最近 / 收藏」胶囊，会播放录屏里的切换动作并切换应用分类。",
+                            "横屏：右侧是游戏原版面板应用列表与分页，点应用启动；竖屏 / 折叠外屏：不显示右侧列表，下方变为 8×2 应用格分页。",
+                            "点左上「代理人攻略」查看仪玄档案说明；点「影画 0/6」徽章可打开余白设置。",
+                            "应用图标随分类切换：全部 / 最近 / 收藏，点按即可直接打开。"},
+                    {"设置、投送与权限",
+                            "打开余白设置：CH.05 的「影画 0/6」徽章，或 CH.03 工具格里的「设置」快捷方式。",
+                            "设置里可切换钴蓝秩序 / 若娜瓦 / 空月之歌 / 新艾利都终端，管理投送文件、通知使用权、短信与相册权限、省电模式与新手引导重看。",
+                            "余白投送收到文件自动存「下载/余白投送」，小浮窗预览，多图宫格，点浮窗编辑，贴边滑走关闭，5 分钟自动消失。",
+                            "把余白设为默认桌面后按 Home 返回；华为 / 荣耀等限制第三方桌面的系统可保留图标从应用列表打开。",
+                            "设置底部「联系我」可复制 QQ、发邮件或打开 GitHub；所有引导都能跳过并随时重看。"}
+            };
+        }
+        return new String[][]{
+                {"欢迎来到钴蓝秩序",
+                        "默认的钴蓝秩序是一张可自由编排的磁贴桌面：冷灰蓝底、白卡圆角，时钟、电量、天气、日历和常用应用已经排好。",
+                        "点按磁贴即可打开应用；正在播放的视频磁贴，右半区是播放控制。",
+                        "应用、图片、视频、时钟、天气、AI 小组件都能钉成任意大小的磁贴。",
+                        "时钟、天气、日历等大磁贴闲置时会自动翻面，背面显示日程、天气或更多信息。",
+                        "全新安装会直接铺好默认磁贴布局；之后可在设置里恢复默认或把当前布局存为默认。"},
+                {"手势与桌面编辑",
+                        "桌面上三种手势最常用：左滑进全部应用，双指捏合进编辑，长按呼出菜单。",
+                        "左滑进入全部应用、右滑回到桌面；也可点底部「全部应用」栏进入。",
+                        "双指捏合进入编辑：拖动磁贴换位、拖动边角改尺寸；顶部编辑栏点磁贴展开，拖动时自动收起、松手展开。",
+                        "长按磁贴打开菜单：改尺寸、翻面、锁定或移除；长按空白处打开设置。",
+                        "编辑栏可点「收起」或拖动右下悬浮球；全部应用页长按应用可进入多选，批量添加或卸载。"},
+                {"全部应用页",
+                        "全部应用页按字母分组，右侧是字母索引条，顶部搜索框可快速找应用，右上角「设置」进入余白设置。",
+                        "点右侧字母或拖动索引条快速跳转；搜索后回车直接定位。",
+                        "长按应用进入多选：可勾选多个应用「添加到桌面」，也可批量「卸载」。",
+                        "从全部应用页右滑或点左上返回，回到磁贴桌面；底部「设为默认桌面」可请求设为系统桌面。",
+                        "新装应用会自动出现在列表；卸载应用后桌面磁贴会暂存，重装可回到原位。"},
+                {"皮肤与壁纸",
+                        "设置里可切换四套皮肤：钴蓝秩序、若娜瓦、空月之歌、新艾利都终端，它们共用同一份桌面布局与素材。",
+                        "桌面壁纸与全部应用页壁纸各自独立：背景设置里分别选择「桌面壁纸」或「全部应用页壁纸」。",
+                        "每个槽位可选相册图片、系统壁纸（跟随壁纸引擎 / 动态壁纸）或皮肤默认。",
+                        "相册图片按原比例居中裁切铺满，不会拉伸变形；全部应用页的相册壁纸同样等比铺满。",
+                        "新艾利都终端是整屏个性皮肤，壁纸固定为原画，不会被相册或投送图片覆盖。"},
+                {"权限、投送与省电",
+                        "通知使用权让磁贴显示正在播放的音乐、视频与购物物流；短信 / 相册权限用于读取真实内容。",
+                        "把余白设为默认桌面后按 Home 返回；华为 / 荣耀等限制第三方桌面的系统，可保留图标从应用列表打开。",
+                        "余白投送收到图片或文件会自动存到「下载/余白投送」，小浮窗预览；多图以宫格显示，点浮窗进图片编辑，贴边可滑走关闭，5 分钟无操作自动消失。",
+                        "「跟随系统省电」开启后，省电模式会自动暂停动画、翻面与轮询，退出省电自动恢复。",
+                        "设置底部「联系我」可复制 QQ、发邮件或打开 GitHub；「新手引导」可随时重看这套引导。"}
+        };
+    }
+
+    /** 按皮肤主题展示它的专属多页新手引导。 */
+    private void showSkinGuide(String skin) {
+        if (guideOverlay != null) return;
+        if (skin == null) skin = Settings.skin(this);
+        stopIdleFx();
+        guideSkin = skin;
+        guidePagesData = skinGuidePages(skin);
+        int pages = guidePagesData.length;
+        boolean zzz = Settings.SKIN_ZZZ.equals(skin);
+        boolean ronova = Settings.SKIN_RONOVA.equals(skin);
+        boolean moon = Settings.SKIN_MOON.equals(skin);
+        boolean candy = !zzz && !ronova && !moon;
+
+        FrameLayout overlay = new FrameLayout(this);
+        if (candy) {
+            overlay.setBackground(new CandyBackdrop());
+            gAccent = Settings.accentOr(this, 0xFF2457F5);
+            gOnAccent = 0xFFFFFFFF;
+            gTitleColor = 0xFF0F172A;
+            gBodyColor = 0xFF55657D;
+            gBulletColor = 0xFF334155;
+            gMutedColor = 0xFF64748B;
+            gCardBg = 0xFFFFFFFF;
+            gCardLine = 0xFFDCE5F2;
+            gDotColor = 0xFFC9D4E4;
+            gSkipColor = 0xFF55657D;
+            gCorner = dp(14);
+        } else if (ronova) {
+            overlay.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    new int[]{0xFF080406, 0xFF1C0B10, 0xFF090507}));
+            gAccent = 0xFFFF6B5E;
+            gOnAccent = 0xFF1A0508;
+            gTitleColor = 0xFFFFF2EE;
+            gBodyColor = 0xFFD6C3BF;
+            gBulletColor = 0xFFFFDDD6;
+            gMutedColor = 0xFFB89A94;
+            gCardBg = 0xCC1A0D11;
+            gCardLine = 0x55E2B56B;
+            gDotColor = 0x553A2226;
+            gSkipColor = 0xFFB89A94;
+            gCorner = dp(14);
+        } else if (moon) {
+            overlay.setBackground(new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                    new int[]{0xFF040818, 0xFF0D1633, 0xFF05091C}));
+            gAccent = 0xFF8CC4F8;
+            gOnAccent = 0xFF061124;
+            gTitleColor = 0xFFF2F7FF;
+            gBodyColor = 0xFFB8C6E6;
+            gBulletColor = 0xFFDCE8FF;
+            gMutedColor = 0xFF8FA2C8;
+            gCardBg = 0xCC0E1936;
+            gCardLine = 0x447FB8F0;
+            gDotColor = 0x447FB8F0;
+            gSkipColor = 0xFF8FA2C8;
+            gCorner = dp(16);
+        } else {
+            overlay.setBackgroundColor(0xFF0A0A0C);
+            gAccent = 0xFFD8FA00;
+            gOnAccent = 0xFF0A0A0C;
+            gTitleColor = 0xFFFFFFFF;
+            gBodyColor = 0xFFC8C8CC;
+            gBulletColor = 0xFFEDEDF0;
+            gMutedColor = 0xFF8A8A90;
+            gCardBg = 0xFF151518;
+            gCardLine = 0x33FFFFFF;
+            gDotColor = 0xFF3A3A40;
+            gSkipColor = 0xFF8A8A90;
+            gCorner = dp(4);
+        }
+        overlay.setClickable(true);
+        overlay.setFocusable(true);
+
+        ScrollView sv = new ScrollView(this);
+        sv.setFillViewport(true);
+        sv.setVerticalScrollBarEnabled(false);
+        sv.setClipToPadding(false);
+        sv.setPadding(0, 0, 0, dp(82));
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        content.setPadding(dp(24), dp(30), dp(24), dp(18));
 
         guideStep = new TextView(this);
-        guideStep.setTextColor(ACCENT);
+        guideStep.setTextColor(gAccent);
         guideStep.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 12);
-        guideStep.setLetterSpacing(0.18f);
+        guideStep.setLetterSpacing(0.14f);
         guideStep.setTypeface(Typeface.DEFAULT_BOLD);
         content.addView(guideStep);
 
         guideTitle = new TextView(this);
-        guideTitle.setTextColor(candySkin ? 0xFF0F172A : 0xFFFFFFFF);
-        guideTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 30);
+        guideTitle.setTextColor(gTitleColor);
+        guideTitle.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 27);
         guideTitle.setTypeface(Typeface.DEFAULT_BOLD);
         guideTitle.setLineSpacing(dp(2), 1.1f);
         LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        tp.topMargin = dp(12);
+        tp.topMargin = dp(10);
         content.addView(guideTitle, tp);
 
         guideBody = new TextView(this);
-        guideBody.setTextColor(candySkin ? 0xFF55657D : 0xFFC2C2CC);
-        guideBody.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
-        guideBody.setLineSpacing(dp(7), 1.2f);
+        guideBody.setTextColor(gBodyColor);
+        guideBody.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14.5f);
+        guideBody.setLineSpacing(dp(5), 1.2f);
         LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        bp.topMargin = dp(14);
+        bp.topMargin = dp(12);
         content.addView(guideBody, bp);
 
-        // 图形区：三种页面共用一块 240dp 高的舞台
-        FrameLayout art = new FrameLayout(this);
-        LinearLayout.LayoutParams ap = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(248));
-        ap.topMargin = dp(30);
-        content.addView(art, ap);
-
-        // 页1：2×2 磁贴
-        LinearLayout tilesWrap = new LinearLayout(this);
-        tilesWrap.setOrientation(LinearLayout.VERTICAL);
-        tilesWrap.setGravity(Gravity.CENTER);
-        int[][] tileColors = candySkin
-                ? new int[][]{{0xFF2457F5, 0xFF0F8F8E}, {0xFFFFFFFF, 0xFF0F172A}}
-                : new int[][]{{0xFFD80073, 0xFFFF7A18}, {0xFFF5F1E8, 0xFF17171C}};
-        for (int r = 0; r < 2; r++) {
-            LinearLayout row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER);
-            for (int c = 0; c < 2; c++) {
-                View tile = new View(this);
-                GradientDrawable g = new GradientDrawable();
-                g.setColor(tileColors[r][c]);
-                g.setCornerRadius(dp(candySkin ? 8 : 3));
-                if (candySkin && tileColors[r][c] == 0xFFFFFFFF) g.setStroke(dp(1), 0xFFE2E8F0);
-                tile.setBackground(g);
-                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(78), dp(78));
-                lp.setMargins(dp(4), dp(4), dp(4), dp(4));
-                row.addView(tile, lp);
-            }
-            tilesWrap.addView(row);
-        }
-        art.addView(tilesWrap, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        guideArtTiles = tilesWrap;
-
-        // 页2：手势清单
-        LinearLayout gestures = new LinearLayout(this);
-        gestures.setOrientation(LinearLayout.VERTICAL);
-        gestures.setGravity(Gravity.CENTER_VERTICAL);
-        String[][] rows = {{"←", "左滑", "打开全部应用"}, {"◉", "双指捏合", "进入编辑：拖磁贴、改尺寸"}, {"✎", "编辑栏", "点磁贴展开，拖动自动收起"}, {"↻", "磁贴闲置", "自动翻面看信息"}};
-        for (String[] rr : rows) {
-            LinearLayout line = new LinearLayout(this);
-            line.setOrientation(LinearLayout.HORIZONTAL);
-            line.setGravity(Gravity.CENTER_VERTICAL);
-            line.setPadding(0, dp(8), 0, dp(8));
-            TextView ic = new TextView(this);
-            ic.setText(rr[0]);
-            ic.setTextColor(ACCENT);
-            ic.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 22);
-            ic.setTypeface(Typeface.DEFAULT_BOLD);
-            ic.setGravity(Gravity.CENTER);
-            LinearLayout.LayoutParams ip = new LinearLayout.LayoutParams(dp(44), dp(44));
-            line.addView(ic, ip);
-            TextView tx = new TextView(this);
-            tx.setText(rr[1] + "　" + rr[2]);
-            tx.setTextColor(candySkin ? 0xFF0F172A : 0xFFE6E6EC);
-            tx.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 16);
-            LinearLayout.LayoutParams lx = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lx.leftMargin = dp(10);
-            line.addView(tx, lx);
-            gestures.addView(line);
-        }
-        art.addView(gestures, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        guideArtGestures = gestures;
-
-        // 页3：权限按钮
-        LinearLayout perms = new LinearLayout(this);
-        perms.setOrientation(LinearLayout.VERTICAL);
-        perms.setGravity(Gravity.CENTER);
-        TextView btnNotify = guideButton("开启通知使用权", false);
-        btnNotify.setOnClickListener(v -> openNotificationAccess());
-        TextView btnMedia = guideButton("允许短信 / 相册权限", false);
-        btnMedia.setOnClickListener(v -> askPermissions());
-        TextView btnHome = guideButton("把余白设为默认桌面", true);
-        btnHome.setOnClickListener(v -> requestHome());
-        perms.addView(btnNotify, new LinearLayout.LayoutParams(dp(260), dp(44)));
-        LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(dp(260), dp(44));
-        mp.topMargin = dp(10);
-        perms.addView(btnMedia, mp);
-        LinearLayout.LayoutParams hp = new LinearLayout.LayoutParams(dp(260), dp(44));
-        hp.topMargin = dp(10);
-        perms.addView(btnHome, hp);
-        art.addView(perms, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        guideArtPerms = perms;
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setPadding(dp(15), dp(14), dp(15), dp(6));
+        GradientDrawable cbg = new GradientDrawable();
+        cbg.setColor(gCardBg);
+        cbg.setCornerRadius(gCorner);
+        cbg.setStroke(dp(1), gCardLine);
+        card.setBackground(cbg);
+        LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cp.topMargin = dp(18);
+        content.addView(card, cp);
+        guideBullets = new LinearLayout(this);
+        guideBullets.setOrientation(LinearLayout.VERTICAL);
+        card.addView(guideBullets, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         sv.addView(content, new ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -2349,13 +2725,13 @@ public class MainActivity extends Activity {
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.HORIZONTAL);
         bottom.setGravity(Gravity.CENTER_VERTICAL);
-        bottom.setPadding(dp(24), dp(10), dp(24), dp(18));
+        bottom.setPadding(dp(24), dp(10), dp(24), dp(16));
 
         guideSkip = new TextView(this);
         guideSkip.setText("跳过");
-        guideSkip.setTextColor(candySkin ? 0xFF55657D : 0xFF8A8A96);
+        guideSkip.setTextColor(gSkipColor);
         guideSkip.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
-        guideSkip.setPadding(dp(4), dp(10), dp(4), dp(10));
+        guideSkip.setPadding(dp(6), dp(10), dp(6), dp(10));
         guideSkip.setOnClickListener(v -> finishGuide());
         LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(0,
                 ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
@@ -2364,31 +2740,30 @@ public class MainActivity extends Activity {
         guideDots = new LinearLayout(this);
         guideDots.setOrientation(LinearLayout.HORIZONTAL);
         guideDots.setGravity(Gravity.CENTER);
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < pages; i++) {
             View dot = new View(this);
             GradientDrawable dg = new GradientDrawable();
             dg.setShape(GradientDrawable.OVAL);
-            dg.setColor(candySkin ? 0xFFC9D4E4 : 0xFF3A3A44);
+            dg.setColor(gDotColor);
             dot.setBackground(dg);
-            LinearLayout.LayoutParams dp2 = new LinearLayout.LayoutParams(dp(7), dp(7));
-            dp2.setMargins(dp(4), 0, dp(4), 0);
-            guideDots.addView(dot, dp2);
+            LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(7), dp(7));
+            dlp.setMargins(dp(4), 0, dp(4), 0);
+            guideDots.addView(dot, dlp);
         }
         bottom.addView(guideDots);
 
         guideNext = new TextView(this);
-        guideNext.setText("下一步");
-        guideNext.setTextColor(0xFFFFFFFF);
+        guideNext.setTextColor(gOnAccent);
         guideNext.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
         guideNext.setTypeface(Typeface.DEFAULT_BOLD);
         guideNext.setGravity(Gravity.CENTER);
         GradientDrawable ng = new GradientDrawable();
-        ng.setColor(ACCENT);
-        ng.setCornerRadius(dp(candySkin ? 8 : 6));
+        ng.setColor(gAccent);
+        ng.setCornerRadius(candy ? dp(9) : (zzz ? dp(4) : dp(12)));
         guideNext.setBackground(ng);
         guideNext.setPadding(dp(22), dp(11), dp(22), dp(11));
         guideNext.setOnClickListener(v -> {
-            if (guidePage < 2) setGuidePage(guidePage + 1);
+            if (guidePage < guidePagesData.length - 1) setGuidePage(guidePage + 1);
             else finishGuide();
         });
         LinearLayout.LayoutParams np = new LinearLayout.LayoutParams(
@@ -2402,104 +2777,91 @@ public class MainActivity extends Activity {
         overlay.addView(sv, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         overlay.addView(bottom, bfp);
-
-        overlay.setOnApplyWindowInsetsListener((v, insets) -> {
-            Insets bars = insets.getInsets(WindowInsets.Type.systemBars());
-            v.setPadding(0, bars.top + dp(6), 0, tutorialSafeBottom(bars.bottom) + dp(4));
-            return insets;
-        });
-
-        guideOverlay = overlay;
-        root.addView(overlay, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        WindowInsets wi = root.getRootWindowInsets();
-        if (wi != null) {
-            Insets bars = wi.getInsets(WindowInsets.Type.systemBars());
-            overlay.setPadding(0, bars.top + dp(6), 0, tutorialSafeBottom(bars.bottom) + dp(4));
+        overlay.setAlpha(0f);
+        attachGuideOverlay(overlay);
+        overlay.animate().alpha(1f).setDuration(animOn ? 240 : 1).start();
+        if (animOn) {
+            content.setAlpha(0f);
+            content.setTranslationY(dp(10));
+            content.animate().alpha(1f).translationY(0f).setDuration(320)
+                    .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
         }
-        root.requestApplyInsets();
         setGuidePage(0);
     }
 
-    private TextView guideButton(String text, boolean filled) {
-        TextView b = new TextView(this);
-        b.setText(text);
-        b.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 15);
-        b.setGravity(Gravity.CENTER);
-        b.setTypeface(Typeface.DEFAULT_BOLD);
-        GradientDrawable g = new GradientDrawable();
-        if (candySkin) {
-            if (filled) {
-                g.setColor(ACCENT);
-                b.setTextColor(0xFFFFFFFF);
-            } else {
-                g.setColor(0xFFFFFFFF);
-                g.setStroke(dp(1), 0xFFE2E8F0);
-                b.setTextColor(0xFF0F172A);
-            }
-        } else if (filled) {
-            g.setColor(ACCENT);
-            b.setTextColor(0xFFFFFFFF);
-        } else {
-            g.setColor(0x00000000);
-            g.setStroke(dp(1), 0x66FFFFFF);
-            b.setTextColor(0xFFE6E6EC);
-        }
-        g.setCornerRadius(dp(candySkin ? 8 : 6));
-        b.setBackground(g);
-        return b;
-    }
-
-    /**
-     * 平板 / 桌面模式下，系统任务栏虽然不显示，但会占住屏幕底部一条很宽的触控区域。
-     * 教程底部按钮若贴着屏幕底边，点击会被任务栏截走。这里统一留出安全区，
-     * 手机按系统栏 inset 收起，平板至少留 160dp。
-     */
-    private int tutorialSafeBottom(int systemBottom) {
-        int bottom = systemBottom;
-        if (getResources().getConfiguration().smallestScreenWidthDp >= 480) {
-            bottom = Math.max(bottom, dp(160));
-        }
-        return bottom;
+    private void addGuideBullet(String text) {
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rlp.bottomMargin = dp(9);
+        row.setLayoutParams(rlp);
+        TextView dot = new TextView(this);
+        dot.setText("•");
+        dot.setTextColor(gAccent);
+        dot.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 14);
+        dot.setTypeface(Typeface.DEFAULT_BOLD);
+        dot.setGravity(Gravity.TOP);
+        row.addView(dot, new LinearLayout.LayoutParams(dp(16), ViewGroup.LayoutParams.WRAP_CONTENT));
+        TextView tx = new TextView(this);
+        tx.setText(text);
+        tx.setTextColor(gBulletColor);
+        tx.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 13.5f);
+        tx.setLineSpacing(dp(4), 1.18f);
+        row.addView(tx, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        guideBullets.addView(row);
     }
 
     private void setGuidePage(int page) {
+        if (guidePagesData == null || page < 0 || page >= guidePagesData.length) return;
         guidePage = page;
-        guideStep.setText(String.format(java.util.Locale.US, "%02d / 03", page + 1));
-        String[] titles = {"把应用，钉成磁贴", "三种手势就够", "把权限，一次开好"};
-        String[] bodies = {
-                "余白是一张会呼吸的桌面。应用、图片、时钟、天气都能钉成任意大小的磁贴，随手翻面看信息。",
-                "左滑进入全部应用，双指捏合进入编辑，轻点磁贴打开应用。编辑时顶部出现编辑栏：点磁贴展开，拖动时自动收起、松手展开；也可点「收起」或拖动右下悬浮球。磁贴闲置时会自己翻面。",
-                "通知使用权让磁贴显示正在播放的音乐、视频和购物物流；短信 / 相册权限用于让磁贴读到真实内容；把余白设为默认桌面，按 Home 键就回到这里。系统省电开启时，余白会自动暂停动画、翻面与轮询。"
-        };
-        guideTitle.setText(titles[page]);
-        guideBody.setText(bodies[page]);
-        guideArtTiles.setVisibility(page == 0 ? View.VISIBLE : View.GONE);
-        guideArtGestures.setVisibility(page == 1 ? View.VISIBLE : View.GONE);
-        guideArtPerms.setVisibility(page == 2 ? View.VISIBLE : View.GONE);
-        guideNext.setText(page == 2 ? "开始使用" : "下一步");
-        for (int i = 0; i < guideDots.getChildCount(); i++) {
-            GradientDrawable d = (GradientDrawable) guideDots.getChildAt(i).getBackground();
-            d.setColor(i == page ? ACCENT : (candySkin ? 0xFFC9D4E4 : 0xFF3A3A44));
+        int total = guidePagesData.length;
+        guideStep.setText(skinLabel(guideSkin) + "  ·  "
+                + String.format(java.util.Locale.US, "%02d / %02d", page + 1, total));
+        guideTitle.setText(guidePagesData[page][0]);
+        guideBody.setText(guidePagesData[page][1]);
+        if (guideBullets != null) {
+            guideBullets.removeAllViews();
+            for (int i = 2; i < guidePagesData[page].length; i++) {
+                addGuideBullet(guidePagesData[page][i]);
+            }
         }
-        guideSkip.setVisibility(page == 2 ? View.INVISIBLE : View.VISIBLE);
+        guideNext.setText(page == total - 1 ? "开始使用" : "下一步");
+        if (guideDots != null) {
+            for (int i = 0; i < guideDots.getChildCount(); i++) {
+                GradientDrawable d = (GradientDrawable) guideDots.getChildAt(i).getBackground();
+                d.setColor(i == page ? gAccent : gDotColor);
+            }
+        }
+        if (guideSkip != null) {
+            guideSkip.setVisibility(page == total - 1 ? View.INVISIBLE : View.VISIBLE);
+        }
     }
 
     private void finishGuide() {
-        getSharedPreferences(PREF_GUIDE, MODE_PRIVATE).edit().putBoolean("done", true).commit();
+        SharedPreferences p = getSharedPreferences(PREF_GUIDE, MODE_PRIVATE);
+        p.edit().putBoolean("done", true)
+                .putBoolean("welcome_done", true)
+                .putBoolean("pending_skin_guide", false)
+                .putBoolean("tutorial_done", true)
+                .commit();
         if (guideOverlay != null) {
             final FrameLayout ov = guideOverlay;
             guideOverlay = null;
-            ov.animate().alpha(0f).setDuration(180).withEndAction(() -> {
+            ov.animate().alpha(0f).setDuration(animOn ? 180 : 1).withEndAction(() -> {
                 root.removeView(ov);
-                ensureDefaultBoard();
-                if (pane != PANE_START) showStart();
-                restoreIdleFx();
-                root.postDelayed(this::maybeShowTutorial, 320);
+                afterGuideClosed();
             }).start();
         } else {
-            maybeShowTutorial();
+            afterGuideClosed();
         }
+    }
+
+    private void afterGuideClosed() {
+        if (zzzSkin) return;
+        ensureDefaultBoard();
+        if (pane != PANE_START) showStart();
+        restoreIdleFx();
     }
 
     private void openNotificationAccess() {
@@ -2520,10 +2882,10 @@ public class MainActivity extends Activity {
 
     private static final String[][] TUT = {
             {"轻点磁贴，打开应用", "点一下应用磁贴就会打开它；正在播放的视频磁贴，右半边是播放控制。"},
-            {"磁贴会自己翻面", "时钟和部分大磁贴闲置时会自动翻面——背面是日历、天气或更多信息，不用手动点。日历磁贴也已重做：2×2 是整月，1×1 是撕页，4×2 是今日日程。"},
+            {"磁贴会自己翻面", "时钟、天气、日历和部分大磁贴闲置时会自动翻面，背面直接看日程、天气或更多信息；不想让它翻，可在设置里关掉自动翻面。"},
             {"左滑，打开全部应用", "在桌面空白处向左滑，进入全部应用列表；向右滑就回到桌面。"},
             {"双指捏合，进入编辑", "两指向中间捏合进入编辑：拖动磁贴换位、改尺寸。顶部编辑栏点磁贴展开，拖动时自动收起、松手展开；也可点「收起」或拖动右下悬浮球。"},
-            {"长按磁贴，弹出菜单", "长按磁贴打开它的菜单，可以改尺寸、翻面或锁定；长按桌面空白处则是打开设置。设置里的「跟随系统省电」会在系统省电时自动暂停动画、翻面与轮询。"}
+            {"长按磁贴，弹出菜单", "长按磁贴打开它的菜单，可改尺寸、翻面或锁定；长按桌面空白处打开设置，换肤、换壁纸和「跟随系统省电」都在那里。系统省电时会自动暂停动画、翻面与轮询。"}
     };
 
     private void maybeShowTutorial() {
@@ -2974,6 +3336,11 @@ public class MainActivity extends Activity {
 
     private void applyInsets() {
         int deskBottom = desktopBottomInset();
+        // 三键导航栏（经典导航键）：自绘的月落桌面 / ZZZ WebView 皮肤不读 insets，由宿主把导航栏高度传进去，
+        // 让底注 / Dock / 胶囊条 / 图标格抬到导航栏上方（壁纸仍铺到屏幕底）；手势导航传 0，保持原来的铺满样子。
+        int navPx = isGestureNav() ? 0 : insetBottom;
+        if (zzzView != null) zzzView.setNavInset(navPx);
+        if (moonDesk != null) moonDesk.setNavInset(navPx);
         if (startScroll != null) {
             // 底部给系统导航栏/手势条留出安全区；编辑栏改为浮动覆盖，不再把桌面整体下推
             startScroll.setPadding(0, insetTop + (pixelSkin ? dp(22) : (ronovaSkin ? dp(62) : (moonSkin ? dp(62) : 0))), 0,
@@ -3845,8 +4212,17 @@ public class MainActivity extends Activity {
             }
             @Override public boolean hapticEnabled() { return Settings.haptic(MainActivity.this); }
         });
+        // 全部应用页动态壁纸：录屏「月灵晶塔」处理后的循环视频（已去游戏 UI / UID），垫在 moonApps 之下；
+        // 解码启动成功后回调 setVideoBackdrop(true) → MoonTrackView 不再自绘静态底图，只叠压暗层/星点/星轨/图标
+        moonVideo = new MoonVideoBg(this);
+        moonVideo.setListener(rendering -> {
+            if (moonApps != null) moonApps.setVideoBackdrop(rendering);
+        });
+        paneView.addView(moonVideo, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         paneView.addView(moonApps, new FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        moonApps.attachVideoLayer(moonVideo);
         searchBox = moonApps.getSearchBox();
         // 建视图时就把 insets 推给星盘：预热底图按最终几何画，进页不再重建
         moonApps.setSystemInsets(realTop, insetBottom, insetIme);
@@ -5058,6 +5434,19 @@ public class MainActivity extends Activity {
             if (leaveStart) tv.setVideoPlaying(false);
             else if (videoAutoplayOn) tv.setVideoPlaying(visible);
         }
+        updateMoonAppsVideo();
+    }
+
+    /**
+     * 空月之歌全部应用页动态壁纸（MoonVideoBg）开关：
+     * 只在全部应用页可见（或切页过渡进行中——淡入淡出/倒放需要它还在播）、未开设置页、未进后台、未省电/关动画时播放；
+     * 其余一律释放解码器，回落静态底图（scene_bg*.jpg，同一视频的静帧）。
+     */
+    private void updateMoonAppsVideo() {
+        if (moonVideo == null) return;
+        boolean on = moonSkin && !zzzSkin && animOn && !powerSaveActive && !settingsOpen
+                && (pane == PANE_APPS || (moonApps != null && moonApps.isIntroMode()));
+        moonVideo.setActive(on);
     }
 
     private TileView createTile(TileSpec s) {
@@ -8014,7 +8403,8 @@ public class MainActivity extends Activity {
     }
 
     private boolean hasAppTiles(ArrayList<TileSpec> list) {
-        for (TileSpec t : list) if (!t.isSystem()) return true;
+        // AI 小组件是首次启动自动补的，不能拿它当作「用户桌面已有布局」的证据。
+        for (TileSpec t : list) if (!t.isSystem() && !t.isAi()) return true;
         return false;
     }
 
@@ -8174,7 +8564,8 @@ public class MainActivity extends Activity {
     private void replaceAppsBgBitmap(Bitmap b) {
         Bitmap old = appsBgBitmap;
         appsBgBitmap = b;
-        if (appPane != null && appPane.getBackground() instanceof android.graphics.drawable.BitmapDrawable) {
+        if (appPane != null && (appPane.getBackground() instanceof android.graphics.drawable.BitmapDrawable
+                || appPane.getBackground() instanceof CenterCropDrawable)) {
             appPane.setBackground(null);
         }
         if (old != null && old != b && !old.isRecycled()) {
@@ -8276,7 +8667,7 @@ public class MainActivity extends Activity {
         if (ronovaSkin) {
             base = 0xFF060407;
             Bitmap sleep = ronovaAsset("ronova-sleep.jpg", true);
-            if (sleep != null) top = new android.graphics.drawable.BitmapDrawable(getResources(), sleep);
+            if (sleep != null) top = new CenterCropDrawable(sleep);
         } else if (moonSkin) {
             // 星轨过境页整页自绘（底图 / 压暗 / 特效全在 MoonTrackView.onDraw 里）：
             // appPane 必须保持透明——切页「星落成拱 · 穿云版」前 1.5s 靠它透出下层桌面，
@@ -8311,8 +8702,7 @@ public class MainActivity extends Activity {
             if (appsTopScrim != null) appsTopScrim.setVisibility(View.GONE);
             if (appsWall == 3 && appsBgBitmap == null) loadAppsBg();
             if (appsWall == 3 && appsBgBitmap != null) {
-                appPane.setBackground(new android.graphics.drawable.BitmapDrawable(
-                        getResources(), appsBgBitmap));
+                appPane.setBackground(new CenterCropDrawable(appsBgBitmap));
                 ronovaApps.setBackdropBehind(true);
                 if (pane == PANE_APPS) {
                     applyWall();
@@ -8381,8 +8771,7 @@ public class MainActivity extends Activity {
             applyWall();
         }
         if (appsWall == 3 && appsBgBitmap != null) {
-            appPane.setBackground(new android.graphics.drawable.BitmapDrawable(
-                    getResources(), appsBgBitmap));
+            appPane.setBackground(new CenterCropDrawable(appsBgBitmap));
         } else if (appsWall == 0) {
             appPane.setBackgroundColor(Color.BLACK);
         } else if (appsWall == 1) {
@@ -9005,9 +9394,15 @@ public class MainActivity extends Activity {
                     false, false, () -> DropGuardService.openBatterySettings(this));
             // 多设备共享文件夹（0.3.212）：电脑 / 手机 / 平板所有投送文件看同一份列表，任意终端可管理
             addSettingsRow(system, GlyphView.BOX, "共享文件夹",
-                    "电脑 / 手机 / 平板共用 · 缩略图、打开、删除；删除一处其它设备静默同步",
+                    "电脑 / 手机 / 平板共用 · 缩略图、打开、删除；支持发送到电脑与附近互传（LocalSend 兼容）",
                     settingsChip("管理", false, false), false, false,
                     () -> startActivity(new Intent(MainActivity.this, DropLibraryActivity.class)));
+            final boolean lsPinOn = LocalSend.hasPin(this);
+            addSettingsRow(system, GlyphView.SHIELD, "附近互传 PIN",
+                    lsPinOn ? "已设置 PIN · 附近设备发文件到余白时需要输入该 PIN"
+                            : "未设置 · 同一 Wi-Fi 下的附近设备首次确认后即可发送",
+                    settingsChip(lsPinOn ? "修改" : "设置", !lsPinOn, false), false, false,
+                    () -> showLocalSendPinDialog());
         }
         boolean notified = MediaSessionWatcher.authorized(this);
         addSettingsRow(system, GlyphView.BELL, "通知使用权",
@@ -9025,15 +9420,19 @@ public class MainActivity extends Activity {
                 settingsChip(perms ? "已授权" : "待授权", perms, false),
                 false, false, () -> askPermissions());
         addSettingsRow(system, GlyphView.GUIDE, "新手引导",
-                "磁贴、编辑、日历与省电", settingsChip("重看", false, false),
+                "四套皮肤欢迎页与专属引导", settingsChip("重看", false, false),
                 false, false, () -> {
                     hideSettings();
-                    showGuide();
+                    showWelcome();
                 });
         addSettingsRow(system, GlyphView.GUIDE, "桌面教程",
-                "聚光灯认识新桌面", settingsChip("重看", false, false),
+                "聚光灯认识磁贴桌面", settingsChip("重看", false, false),
                 false, false, () -> {
                     hideSettings();
+                    if (moonSkin || zzzSkin) {
+                        toast("当前皮肤没有磁贴，请重看「新手引导」");
+                        return;
+                    }
                     getSharedPreferences(PREF_GUIDE, MODE_PRIVATE).edit()
                             .putBoolean("tutorial_done", false).commit();
                     root.post(this::maybeShowTutorial);
@@ -9046,6 +9445,24 @@ public class MainActivity extends Activity {
                 "v" + versionName() + " · " + specs.size() + " 块磁贴 · " + allApps.size() + " 个应用",
                 settingsChip("v" + versionName(), false, false),
                 false, false, null);
+
+        // ---- 联系我（设置页最底部） ----
+        final String contactQq = "1310617762";
+        final String contactMail = "q1310617762@gmail.com";
+        final String contactGitHub = "q1310617762-web";
+        addSettingsSection(host, "联系我");
+        LinearLayout contact = addSettingsCard(host);
+        addSettingsRow(contact, GlyphView.SPARK, "余白 YOHAKU", "网名 · 桌面作者",
+                settingsChip("作者", true, false), false, false, null);
+        addSettingsRow(contact, GlyphView.CHAT, "QQ", contactQq,
+                settingsChip("复制", true, false), false, false,
+                () -> copyContactValue("QQ", contactQq));
+        addSettingsRow(contact, GlyphView.MAIL, "邮箱", contactMail,
+                settingsChip("发邮件", true, false), false, false,
+                () -> openContactMail(contactMail));
+        addSettingsRow(contact, GlyphView.CODE, "GitHub", contactGitHub,
+                settingsChip("打开", true, false), false, false,
+                () -> openBrowser("https://github.com/" + contactGitHub));
 
         TextView footer = new TextView(this);
         footer.setText("余白 YOHAKU · 设置与编辑栏 " + versionName());
@@ -9882,6 +10299,7 @@ public class MainActivity extends Activity {
         if (moonDesk != null) moonDesk.setAnimActive(false);   // 设置页不透明盖住桌面：停掉月落桌面动效
         if (moonDesk != null) moonDesk.hideDropFx();            // 投送星轨特效也不在设置页后面空转
         if (zzzView != null) zzzView.setCovered(true);          // 停掉立绘视频解码
+        updateMoonAppsVideo();                                  // 设置页不透明盖住全部应用页：停掉动态壁纸解码
         updateStatusBar();
     }
 
@@ -9893,6 +10311,7 @@ public class MainActivity extends Activity {
             zzzPushSnapshots();          // 设置页里可能改了皮肤/应用，回来刷新一帧
             zzzView.setCovered(false);
         }
+        updateMoonAppsVideo();           // 关设置页：若仍在全部应用页则恢复动态壁纸
         updateStatusBar();
         restoreIdleFx();
     }
@@ -11541,6 +11960,29 @@ public class MainActivity extends Activity {
         return null;
     }
 
+    /** 联系我：复制 QQ / 邮箱等内容到剪贴板 */
+    private void copyContactValue(String label, String value) {
+        try {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) cm.setPrimaryClip(ClipData.newPlainText(label, value));
+            toast("已复制" + label + "：" + value);
+        } catch (Throwable t) {
+            toast("复制失败");
+        }
+    }
+
+    /** 联系我：调用邮件应用；没有邮件应用时退回复制邮箱 */
+    private void openContactMail(String email) {
+        try {
+            Intent i = new Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:" + email));
+            i.putExtra(Intent.EXTRA_SUBJECT, "余白 YOHAKU 反馈");
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Throwable t) {
+            copyContactValue("邮箱", email);
+        }
+    }
+
     /** 打开浏览器首页；传空串就是百度首页。 */
     public boolean openBrowser(String urlOrEmpty) {
         String url = urlOrEmpty == null ? "" : urlOrEmpty.trim();
@@ -12062,6 +12504,7 @@ public class MainActivity extends Activity {
             if (moonDesk != null) moonDesk.refreshNow();
             if (zzzView != null) zzzPushInfo();   // 新艾利都终端：天气/温度刷新后捎给页面
         }));
+        if (zzzSkin) zzzNewsTick();   // 新艾利都终端 CH.01 通告条：新闻快讯滚动（10 分钟 TTL，过期才联网）
     }
 
     private String timeStr() {
@@ -13267,7 +13710,8 @@ public class MainActivity extends Activity {
                 SAVE = 11, LAYERS = 12, HOME = 13, EYE = 14, BROOM = 15,
                 WAVE = 16, PINCH = 17, BELL = 18, SHIELD = 19, GUIDE = 20,
                 INFO = 21, RESET = 22, WIDGET = 23, CHECK = 24, MORE = 25,
-                SLIDERS = 26, PLUS = 27, TRASH = 28, BACK = 29, CLOSE = 30, BATTERY = 31, BOX = 32;
+                SLIDERS = 26, PLUS = 27, TRASH = 28, BACK = 29, CLOSE = 30, BATTERY = 31, BOX = 32,
+                CHAT = 33, MAIL = 34, CODE = 35;
 
         private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
         private int color = 0xFFB9B6C1;
@@ -13481,6 +13925,24 @@ public class MainActivity extends Activity {
                     p.moveTo(4, 11); p.lineTo(20, 11);
                     p.moveTo(12, 7); p.lineTo(12, 11);
                     p.moveTo(8, 15); p.lineTo(16, 15);
+                    canvas.drawPath(p, paint);
+                    break;
+                case CHAT:
+                    roundRect(canvas, 3, 5, 21, 17, 4f);
+                    p.moveTo(7.5f, 17); p.lineTo(6.5f, 21); p.lineTo(11.5f, 17);
+                    canvas.drawPath(p, paint);
+                    paint.setStyle(Paint.Style.FILL);
+                    dot(canvas, 8, 11, 1.1f); dot(canvas, 12, 11, 1.1f); dot(canvas, 16, 11, 1.1f);
+                    break;
+                case MAIL:
+                    roundRect(canvas, 3, 5, 21, 19, 2.5f);
+                    p.moveTo(4, 7); p.lineTo(12, 13); p.lineTo(20, 7);
+                    canvas.drawPath(p, paint);
+                    break;
+                case CODE:
+                    p.moveTo(9, 7); p.lineTo(4, 12); p.lineTo(9, 17);
+                    p.moveTo(15, 7); p.lineTo(20, 12); p.lineTo(15, 17);
+                    p.moveTo(13, 5); p.lineTo(11, 19);
                     canvas.drawPath(p, paint);
                     break;
             }
@@ -13761,12 +14223,20 @@ public class MainActivity extends Activity {
         @Override public String zzzBootstrapJson() { return zzzBootJson; }
         @Override public String zzzDynamicJson() { return zzzDynJson; }
         @Override public String zzzInfoJson() { return zzzBuildInfoJson(); }
+        @Override public String zzzNewsJson() { return ZzzNews.json(); }
         @Override public void zzzOnLaunch(String pkg) { zzzHandleLaunch(pkg); }
         @Override public void zzzOnOpenSettings() { showSettings(); }
+        @Override public void zzzOnOpenUrl(String url) { zzzOpenNewsUrl(url); }
         @Override public void zzzOnSetFavs(String json) { zzzSaveFavs(json); }
+        @Override public void zzzOnSetPicks(String json) { zzzSavePicks(json); }
         @Override public void zzzOnHaptic() { zzzBuzz(); }
         @Override public void zzzOnPage(String page) { /* 页面位置只记在 ZzzSkinView.lastPage，返回键用 */ }
+        @Override public void zzzOnInputFocus(boolean on) { if (zzzView != null) zzzView.setInputFocus(on); }
         @Override public void zzzOnDropClear() { DropFlash.clearDesktopPhoto(MainActivity.this); zzzPushedDrop = ""; }
+        @Override public void zzzOnOpenDropLibrary() { zzzOpenDropLibrary(); }
+        @Override public String zzzCalendarJson() { return zzzReadCalendarJson(); }
+        @Override public void zzzOnAddEvent() { zzzAddCalendarEvent(); }
+        @Override public void zzzOnRequestCalendar() { zzzRequestCalendarPerm(); }
     };
 
     /** onCreate 末尾（应用列表就绪后）：生成快照并开始加载 assets/zzz 页面 */
@@ -13780,6 +14250,151 @@ public class MainActivity extends Activity {
             zzzView.load((int) code);
             zzzPushDropPhoto();   // 隔空投送：上次留下的投送照片（页面加载完由 onPageFinished 补推）
         }
+        // CH.01 通告条 · 新闻快讯滚动：先用缓存（页面加载完补推），再按 TTL 触发一次联网刷新
+        ZzzNews.load(this);
+        zzzPushNews();
+        zzzNewsTick();
+    }
+
+    /** CH.04 绳网推送新闻页：点新闻卡 → 系统浏览器打开原文（只放行 http/https） */
+    /** 绝区零 CH.01 隔空投送收图牌：点整块 → 打开投送文件管理页（与设置「共享文件夹 · 管理」同一页面 DropLibraryActivity） */
+    private void zzzOpenDropLibrary() {
+        try {
+            startActivity(new Intent(MainActivity.this, DropLibraryActivity.class));
+        } catch (Throwable t) {
+            Logs.once("MainActivity.java:zzzOpenDropLibrary", t);
+            Toast.makeText(this, "打不开投送文件管理", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void zzzOpenNewsUrl(String url) {
+        try {
+            if (url == null) return;
+            String u = url.trim();
+            if (!(u.startsWith("http://") || u.startsWith("https://"))) return;
+            android.content.Intent it = new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(u));
+            it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(it);
+        } catch (Throwable t) {
+            android.util.Log.w("YohakuZzz", "open news url failed", t);
+            Toast.makeText(this, "没有可打开网页的浏览器", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** 绝区零 CH.01 通告条 · 新闻快讯：页面随 updateClock 每 60 秒问一次（ZzzNews 内部 10 分钟 TTL，过期才真联网） */
+    private void zzzNewsTick() {
+        if (!zzzSkin || zzzView == null) return;
+        ZzzNews.refresh(this, () -> ui.post(() -> {
+            if (!zzzSkin || zzzView == null) return;
+            zzzPushNews();
+        }));
+    }
+
+    /** 把 ZzzNews 当前这批复盘 JSON 推给页面（同一批 ZzzSkinView 自己去重） */
+    private void zzzPushNews() {
+        if (!zzzSkin || zzzView == null) return;
+        String j = ZzzNews.json();
+        if (j != null && !j.isEmpty()) zzzView.pushNews(j);
+    }
+
+    /* ---------------- CH.04 日程：读系统日历今日日程 / 打开系统日历新建 / 申请读权限 ---------------- */
+
+    private static final int REQ_ZZZ_CAL = 9003;
+
+    /** 读系统日历今日 00:00–24:00 的日程（CalendarContract.Instances 已展开重复日程）；没权限返回 {"perm":0,"items":[]} */
+    private String zzzReadCalendarJson() {
+        org.json.JSONObject o = new org.json.JSONObject();
+        org.json.JSONArray arr = new org.json.JSONArray();
+        boolean perm = false;
+        try {
+            perm = checkSelfPermission(android.Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED;
+            o.put("perm", perm ? 1 : 0);
+            if (perm) {
+                java.util.Calendar c = java.util.Calendar.getInstance();
+                c.set(java.util.Calendar.HOUR_OF_DAY, 0);
+                c.set(java.util.Calendar.MINUTE, 0);
+                c.set(java.util.Calendar.SECOND, 0);
+                c.set(java.util.Calendar.MILLISECOND, 0);
+                long ds = c.getTimeInMillis();
+                c.add(java.util.Calendar.DAY_OF_MONTH, 1);
+                long de = c.getTimeInMillis();
+                android.net.Uri uri = android.provider.CalendarContract.Instances.CONTENT_URI.buildUpon()
+                        .appendPath(String.valueOf(ds)).appendPath(String.valueOf(de)).build();
+                String[] proj = {
+                        android.provider.CalendarContract.Instances.TITLE,
+                        android.provider.CalendarContract.Instances.BEGIN,
+                        android.provider.CalendarContract.Instances.END,
+                        android.provider.CalendarContract.Instances.ALL_DAY,
+                        android.provider.CalendarContract.Instances.EVENT_LOCATION,
+                        android.provider.CalendarContract.Instances.CALENDAR_DISPLAY_NAME };
+                android.database.Cursor cur = null;
+                try {
+                    cur = getContentResolver().query(uri, proj, null, null,
+                            android.provider.CalendarContract.Instances.BEGIN + " ASC");
+                    while (cur != null && cur.moveToNext() && arr.length() < 40) {
+                        String t = cur.getString(0);
+                        if (t == null || t.trim().isEmpty()) continue;
+                        org.json.JSONObject it = new org.json.JSONObject();
+                        it.put("t", t.trim());
+                        it.put("s", cur.getLong(1));
+                        it.put("e", cur.getLong(2));
+                        if (cur.getInt(3) == 1) it.put("allday", 1);
+                        String loc = cur.getString(4);
+                        if (loc != null && !loc.trim().isEmpty()) it.put("l", loc.trim());
+                        String cal = cur.getString(5);
+                        if (cal != null && !cal.trim().isEmpty()) it.put("c", cal.trim());
+                        arr.put(it);
+                    }
+                } catch (SecurityException se) {
+                    perm = false;
+                    o.put("perm", 0);
+                    arr = new org.json.JSONArray();
+                } finally {
+                    if (cur != null) { try { cur.close(); } catch (Throwable ignored) { Logs.once("MainActivity.java:zzzcal", ignored); } }
+                }
+            }
+            o.put("items", arr);
+            o.put("at", System.currentTimeMillis());
+        } catch (Throwable t) {
+            try { o.put("perm", perm ? 1 : 0); o.put("items", arr); } catch (Throwable ignored) { Logs.once("MainActivity.java:zzzcal2", ignored); }
+        }
+        return o.toString();
+    }
+
+    /** CH.04 日程：日期牌「+」→ 调起系统日历新建日程界面（ACTION_INSERT 无需 WRITE_CALENDAR 写权限）；默认从下一个整点起 1 小时 */
+    private void zzzAddCalendarEvent() {
+        try {
+            long now = System.currentTimeMillis();
+            long begin = ((now / 3600000L) + 1) * 3600000L;
+            android.content.Intent it = new android.content.Intent(android.content.Intent.ACTION_INSERT);
+            it.setData(android.provider.CalendarContract.Events.CONTENT_URI);
+            it.putExtra(android.provider.CalendarContract.EXTRA_EVENT_BEGIN_TIME, begin);
+            it.putExtra(android.provider.CalendarContract.EXTRA_EVENT_END_TIME, begin + 3600000L);
+            it.addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(it);
+        } catch (Throwable t) {
+            android.util.Log.w("YohakuZzz", "add calendar event failed", t);
+            Toast.makeText(this, "没有可用的日历应用", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    /** CH.04 日程：申请读取日历权限（已授权就直接推一份最新日程） */
+    private void zzzRequestCalendarPerm() {
+        if (checkSelfPermission(android.Manifest.permission.READ_CALENDAR) == PackageManager.PERMISSION_GRANTED) {
+            zzzPushCalendar();
+            return;
+        }
+        try {
+            requestPermissions(new String[]{ android.Manifest.permission.READ_CALENDAR }, REQ_ZZZ_CAL);
+        } catch (Throwable t) {
+            android.util.Log.w("YohakuZzz", "request calendar perm failed", t);
+        }
+    }
+
+    /** 读一份最新的系统日历今日日程推给绝区零页面（授权回调 / 回到桌面时调用） */
+    private void zzzPushCalendar() {
+        if (!zzzSkin || zzzView == null) return;
+        try { zzzView.pushCalendar(zzzReadCalendarJson()); } catch (Throwable t) { Logs.once("MainActivity.java:zzzcalpush", t); }
     }
 
     /** 隔空投送 · 桌面收图：把最近一张投送照片（DropFlash 留的副本）连同本机 127.0.0.1 地址推给 ZZZ 页面；没变就不推 */
@@ -13844,11 +14459,13 @@ public class MainActivity extends Activity {
             zzzSeedFavsIfNeeded();
             org.json.JSONArray appsArr = zzzAppsArray();
             org.json.JSONArray favsArr = new org.json.JSONArray(zzzFavs());
+            org.json.JSONArray picksArr = new org.json.JSONArray(zzzPicksJson());
             org.json.JSONArray recArr = zzzRecentsArray();
             org.json.JSONArray lauArr = zzzLaunchesArray();
             org.json.JSONObject boot = new org.json.JSONObject();
             boot.put("apps", appsArr);
             boot.put("favs", favsArr);
+            boot.put("picks", picksArr);
             boot.put("recents", recArr);
             boot.put("launches", lauArr);
             zzzInfoJson = zzzInfoObject().toString();
@@ -13857,7 +14474,7 @@ public class MainActivity extends Activity {
             zzzDynJson = zzzDynamicObject().toString();
             // 省电：bootstrap 装着全部应用图标（dataURL，可达 MB 级）—— 只有应用/收藏/最近/启动记录真变了才重推；
             // 回桌面时电量 / 天气 / uptime 这类易变字段走 dynamic（几 KB）就够
-            String sig = appsArr.length() + ":" + appsArr.toString().hashCode() + "|" + favsArr + "|" + recArr + "|" + lauArr;
+            String sig = appsArr.length() + ":" + appsArr.toString().hashCode() + "|" + favsArr + "|" + picksArr + "|" + recArr + "|" + lauArr;
             if (!sig.equals(zzzPushedBoot)) {
                 zzzPushedBoot = sig;
                 zzzView.pushApps(zzzBootJson);
@@ -13901,6 +14518,7 @@ public class MainActivity extends Activity {
     private org.json.JSONObject zzzDynamicObject() throws Exception {
         org.json.JSONObject d = new org.json.JSONObject();
         d.put("favs", new org.json.JSONArray(zzzFavs()));
+        d.put("picks", new org.json.JSONArray(zzzPicksJson()));
         d.put("recents", zzzRecentsArray());
         d.put("launches", zzzLaunchesArray());
         d.put("info", new org.json.JSONObject(zzzInfoJson));
@@ -14155,6 +14773,42 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) { Logs.once("MainActivity.java:13679", ignored); }
     }
 
+    /* ---- CH.01 常用应用槽位（6 格）：按序号存包名，空串 = 该槽自动补位；存 JSON 数组文本 ---- */
+
+    /** 已保存的常用应用槽位 JSON 数组文本（未设置过返回 "[]"） */
+    private String zzzPicksJson() {
+        String raw = zzzPrefs().getString("picks", "");
+        if (raw == null || raw.isEmpty()) return "[]";
+        try {
+            org.json.JSONArray a = new org.json.JSONArray(raw);
+            org.json.JSONArray out = new org.json.JSONArray();
+            for (int i = 0; i < a.length() && out.length() < 12; i++) {
+                String pkg = a.optString(i, "");
+                out.put(pkg == null ? "" : pkg.trim());
+            }
+            return out.toString();
+        } catch (Throwable ignored) {
+            return "[]";
+        }
+    }
+
+    /** 页面 YohakuZzz.setPicks(json)：只收字符串数组（最多 12 项，包名长度上限 200），不合法直接丢弃 */
+    private void zzzSavePicks(String json) {
+        if (json == null) return;
+        try {
+            org.json.JSONArray arr = new org.json.JSONArray(json);
+            org.json.JSONArray out = new org.json.JSONArray();
+            for (int i = 0; i < arr.length() && out.length() < 12; i++) {
+                Object v = arr.opt(i);
+                String pkg = v instanceof String ? ((String) v).trim() : "";
+                if (pkg.length() > 200) pkg = "";
+                out.put(pkg);
+            }
+            zzzPrefs().edit().putString("picks", out.toString()).apply();
+            zzzPushDynamic();
+        } catch (Throwable ignored) { Logs.once("MainActivity.java:zzzSavePicks", ignored); }
+    }
+
     /** 读取 "a|b|c" 行记录（最近 / 启动日志），保持写入顺序（最新在前） */
     private ArrayList<String[]> zzzPairs(String key, int max) {
         ArrayList<String[]> out = new ArrayList<>();
@@ -14320,5 +14974,43 @@ public class MainActivity extends Activity {
         } catch (Throwable ignored) { Logs.once("MainActivity.java:13844", ignored); }
         if (name == null || name.trim().isEmpty()) name = Build.MODEL;
         return name == null ? "YOHAKU DEVICE" : name.trim();
+    }
+
+    /** 附近互传 PIN：留空保存 = 关闭 PIN（同 Wi-Fi 首次确认后只要信任即可）；填 1~12 位 = 发送方必须带对 PIN。 */
+    private void showLocalSendPinDialog() {
+        final EditText et = new EditText(this);
+        et.setInputType(android.text.InputType.TYPE_CLASS_NUMBER | android.text.InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        et.setHint("留空 = 关闭 PIN；建议 4~6 位数字");
+        et.setSingleLine(true);
+        String cur = LocalSend.hasPin(this) ? getSharedPreferences("yohaku_localsend", MODE_PRIVATE).getString("pin", "") : "";
+        et.setText(cur == null ? "" : cur);
+        try { et.setSelection(et.getText() == null ? 0 : et.getText().length()); } catch (Throwable t) { Logs.once("MainActivity.java:lsPinSel", t); }
+        int pad = Math.round(18 * getResources().getDisplayMetrics().density);
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(pad, pad / 3, pad, 0);
+        box.addView(et, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        new AlertDialog.Builder(this)
+                .setTitle("附近互传 PIN")
+                .setMessage("设置后，其它设备（余白或 LocalSend 客户端）要发文件到这台设备，必须在对方设备上输入这个 PIN。\n留空保存即关闭 PIN。")
+                .setView(box)
+                .setNegativeButton("取消", null)
+                .setNeutralButton("清除 PIN", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int which) {
+                        LocalSend.setPin(MainActivity.this, "");
+                        Toast.makeText(MainActivity.this, "已清除附近互传 PIN", Toast.LENGTH_SHORT).show();
+                        refreshSettings();
+                    }
+                })
+                .setPositiveButton("保存", new android.content.DialogInterface.OnClickListener() {
+                    @Override public void onClick(android.content.DialogInterface d, int which) {
+                        String p = et.getText() == null ? "" : et.getText().toString().trim();
+                        if (p.length() > 12) p = p.substring(0, 12);
+                        LocalSend.setPin(MainActivity.this, p);
+                        Toast.makeText(MainActivity.this, p.isEmpty() ? "已关闭附近互传 PIN" : "已设置附近互传 PIN", Toast.LENGTH_SHORT).show();
+                        refreshSettings();
+                    }
+                })
+                .show();
     }
 }

@@ -3,9 +3,11 @@ package com.yohaku.launcher;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.res.ColorStateList;
 import android.content.res.Configuration;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
@@ -22,6 +24,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.TextUtils;
+import android.text.InputType;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -29,9 +32,11 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowInsets;
 import android.view.WindowManager;
+import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -72,21 +77,32 @@ public class DropLibraryActivity extends Activity {
     private static final int AMBER = 0xFFD6A142;
     private static final int RED = 0xFFFF7A7A;
     private static final String K_CACHE = "lib_cache";
+    private static final int REQ_PICK_FILES = 0x4C53;
+    private static final int REQ_PICK_FILES_PC = 0x4C54;
     private static final Map<String, Bitmap> THUMBS = new ConcurrentHashMap<>();
 
     private final Handler ui = new Handler(Looper.getMainLooper());
     private final ExecutorService io = Executors.newSingleThreadExecutor();
+    private final ExecutorService sendIo = Executors.newSingleThreadExecutor();
     private LinearLayout list;
     private TextView hint, emptyTitle, emptySub, refreshBtn;
-    private TextView backBtn, titleView, subView, multiBtn, selAllBtn, deleteSelBtn;
+    private TextView backBtn, titleView, subView, multiBtn, selAllBtn, deleteSelBtn, sendSelBtn;
     private LinearLayout selectBar;
     private ScrollView scroll;
     private View emptyBox;
+    private TextView nearbyState, nearbySendBtn;
+    private View pcBar;
+    private TextView pcState, pcSub, pcSendBtn;
     private SharedPreferences sp;
     private boolean loading = false;
     private boolean resumed = false;
     private String lastSig = "";
     private AlertDialog openDialog;
+    private AlertDialog sendDialog;
+    private AlertDialog pcDialog;
+    private boolean pcOnline = false;
+    private boolean pcChecked = false;
+    private boolean pcUploading = false;
 
     // 多选（0.3.213 同版增补）：点右上「多选」或长按任意一行进入；刷新列表时保留仍然存在的选中项
     private boolean selectionMode = false;
@@ -104,6 +120,14 @@ public class DropLibraryActivity extends Activity {
             if (!resumed) return;
             loadLibrary(false);
             ui.postDelayed(this, 3000);
+        }
+    };
+
+    private final Runnable nearbyPoll = new Runnable() {
+        @Override public void run() {
+            if (!resumed) return;
+            refreshNearbyUi();
+            ui.postDelayed(this, 700);
         }
     };
 
@@ -129,19 +153,58 @@ public class DropLibraryActivity extends Activity {
         resumed = true;
         ui.removeCallbacks(pollTask);
         ui.postDelayed(pollTask, 3000);
+        // 附近互传：页面打开时确保服务在跑并立刻广播一次，附近设备 1~2 秒内出现
+        try { LocalSend.start(this); LocalSend.scan(this); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:lsStart", t); }
+        ui.removeCallbacks(nearbyPoll);
+        ui.post(nearbyPoll);
     }
 
     @Override protected void onPause() {
         resumed = false;
         ui.removeCallbacks(pollTask);
+        ui.removeCallbacks(nearbyPoll);
         try { if (openDialog != null && openDialog.isShowing()) openDialog.dismiss(); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:dlg", t); }
+        try { if (sendDialog != null && sendDialog.isShowing()) sendDialog.dismiss(); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:sendDlg", t); }
+        try { if (pcDialog != null && pcDialog.isShowing()) pcDialog.dismiss(); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:pcDlg", t); }
         super.onPause();
     }
 
     @Override protected void onDestroy() {
         ui.removeCallbacksAndMessages(null);
         try { io.shutdownNow(); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:io", t); }
+        try { sendIo.shutdownNow(); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:sendIo", t); }
         super.onDestroy();
+    }
+
+    @Override protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (resultCode != RESULT_OK || data == null) return;
+        if (requestCode != REQ_PICK_FILES && requestCode != REQ_PICK_FILES_PC) return;
+        final List<Uri> uris = collectPickerUris(data);
+        if (uris.isEmpty()) return;
+        if (requestCode == REQ_PICK_FILES_PC) {
+            uploadUrisToPc(uris, null, false);
+            return;
+        }
+        try { LocalSend.scan(this); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:pickScan", t); }
+        chooseDevicePicker(uris, 0);
+    }
+
+    private List<Uri> collectPickerUris(Intent data) {
+        final List<Uri> uris = new ArrayList<>();
+        try {
+            ClipData cd = data.getClipData();
+            if (cd != null) {
+                for (int i = 0; i < cd.getItemCount(); i++) {
+                    Uri u = cd.getItemAt(i).getUri();
+                    if (u != null) uris.add(u);
+                }
+            }
+            if (uris.isEmpty() && data.getData() != null) uris.add(data.getData());
+        } catch (Throwable t) {
+            Logs.once("DropLibraryActivity.java:pickResult", t);
+        }
+        return uris;
     }
 
     @Override public void onBackPressed() {
@@ -202,7 +265,7 @@ public class DropLibraryActivity extends Activity {
         LinearLayout.LayoutParams tcp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
         tcp.leftMargin = dp(4);
         titleView = tv("共享文件夹", 19f, TXT, true);
-        subView = tv("电脑 · 手机 · 平板共用一份 · 删除一处，其它设备静默同步", 11f, SUB, false);
+        subView = tv("电脑 · 手机 · 平板共用一份 · 删除一处，其它设备静默同步 · 支持发送到电脑/附近互传", 11f, SUB, false);
         subView.setSingleLine(true);
         subView.setEllipsize(TextUtils.TruncateAt.END);
         titleCol.addView(titleView);
@@ -255,6 +318,78 @@ public class DropLibraryActivity extends Activity {
         hint.setPadding(dp(16), dp(8), dp(16), dp(6));
         root.addView(hint, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
+        // ---- 电脑入口：共享文件夹页直接选文件/图片发到电脑（不依赖 LocalSend 发现）
+        LinearLayout pcCard = new LinearLayout(this);
+        pcCard.setOrientation(LinearLayout.HORIZONTAL);
+        pcCard.setGravity(Gravity.CENTER_VERTICAL);
+        pcCard.setPadding(dp(10), dp(7), dp(10), dp(8));
+        pcBar = pcCard;
+        LinearLayout.LayoutParams pcp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pcp.leftMargin = dp(12);
+        pcp.rightMargin = dp(12);
+        pcp.bottomMargin = dp(4);
+        TextView pcIco = tv("电", 12f, ACC, true);
+        pcIco.setGravity(Gravity.CENTER);
+        pcIco.setBackground(bg(0x1F3FBF90, 0x553FBF90, dp(1), 8));
+        LinearLayout.LayoutParams pclp = new LinearLayout.LayoutParams(dp(30), dp(30));
+        pclp.rightMargin = dp(8);
+        pcCard.addView(pcIco, pclp);
+        LinearLayout pcCol = new LinearLayout(this);
+        pcCol.setOrientation(LinearLayout.VERTICAL);
+        pcState = tv("电脑 · 正在连接…", 11.5f, SUB, true);
+        pcState.setSingleLine(true);
+        pcState.setEllipsize(TextUtils.TruncateAt.END);
+        pcSub = tv("图片 / 文件可发送到电脑共享文件夹", 10f, SUB, false);
+        pcSub.setSingleLine(true);
+        pcSub.setEllipsize(TextUtils.TruncateAt.END);
+        pcCol.addView(pcState);
+        pcCol.addView(pcSub);
+        pcCard.addView(pcCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        pcSendBtn = tv("发送到电脑", 11.5f, 0xFF062016, true);
+        pcSendBtn.setGravity(Gravity.CENTER);
+        pcSendBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        pcSendBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { pickFilesForPc(); }
+        });
+        LinearLayout.LayoutParams pcbp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        pcbp.leftMargin = dp(6);
+        pcCard.addView(pcSendBtn, pcbp);
+        pcCard.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { pickFilesForPc(); }
+        });
+        root.addView(pcCard, pcp);
+
+        // ---- 附近互传条（LocalSend v2 兼容）：显示已发现设备，右边发送本机文件
+        LinearLayout nearbyBar = new LinearLayout(this);
+        nearbyBar.setOrientation(LinearLayout.HORIZONTAL);
+        nearbyBar.setGravity(Gravity.CENTER_VERTICAL);
+        nearbyBar.setPadding(dp(12), dp(4), dp(12), dp(8));
+        nearbyBar.setBackground(bg(CARD, STROKE, dp(1), 10));
+        LinearLayout.LayoutParams nbp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        nbp.leftMargin = dp(12);
+        nbp.rightMargin = dp(12);
+        nbp.bottomMargin = dp(4);
+        nearbyState = tv("附近互传 · 正在查找附近设备…", 11f, SUB, false);
+        nearbyState.setMaxLines(2);
+        nearbyState.setEllipsize(TextUtils.TruncateAt.END);
+        nearbyState.setPadding(dp(10), dp(8), dp(6), dp(8));
+        nearbyState.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showNearbyDialog(); }
+        });
+        nearbyBar.addView(nearbyState, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        nearbySendBtn = tv("发送文件", 12f, ACC, true);
+        nearbySendBtn.setGravity(Gravity.CENTER);
+        nearbySendBtn.setPadding(dp(10), dp(7), dp(10), dp(7));
+        nearbySendBtn.setBackground(bg(0x1F3FBF90, 0x553FBF90, dp(1), 8));
+        nearbySendBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { pickFilesForSend(); }
+        });
+        nearbyBar.addView(nearbySendBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        nearbyBar.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { showNearbyDialog(); }
+        });
+        root.addView(nearbyBar, nbp);
+
         // ---- 列表
         scroll = new ScrollView(this);
         scroll.setFillViewport(true);
@@ -286,17 +421,28 @@ public class DropLibraryActivity extends Activity {
         deleteSelBtn.setOnClickListener(new View.OnClickListener() {
             @Override public void onClick(View v) { confirmDeleteSelected(); }
         });
-        selectBar.addView(deleteSelBtn, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        sendSelBtn = tv("发送到设备", 13.5f, ACC, true);
+        sendSelBtn.setGravity(Gravity.CENTER);
+        sendSelBtn.setPadding(dp(8), dp(10), dp(8), dp(10));
+        sendSelBtn.setBackground(bg(0x1F3FBF90, 0x553FBF90, dp(1), 10));
+        sendSelBtn.setOnClickListener(new View.OnClickListener() {
+            @Override public void onClick(View v) { sendSelectedToNearby(); }
+        });
+        LinearLayout.LayoutParams sblp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        sblp.rightMargin = dp(8);
+        selectBar.addView(sendSelBtn, sblp);
+        selectBar.addView(deleteSelBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
         selectBar.setVisibility(View.GONE);
         root.addView(selectBar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // ---- 底部说明
-        TextView foot = tv("原件：手机 / 平板在 Download/余白投送，电脑在「图片」。删除只在本机提醒，其它设备无声同步。", 10.5f, SUB, false);
+        TextView foot = tv("原件：手机 / 平板在 Download/余白投送，电脑在「图片」。上方「发送到电脑」可直接把本机图片/文件发到电脑并入共享文件夹；附近互传（LocalSend 兼容）收到的文件也存这里；删除只在本机提醒，其它余白设备无声同步。", 10.5f, SUB, false);
         foot.setPadding(dp(16), dp(7), dp(16), dp(9));
         foot.setSingleLine(false);
         root.addView(foot, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
+        refreshPcUi();
     }
 
     private View buildEmptyBox() {
@@ -312,7 +458,7 @@ public class DropLibraryActivity extends Activity {
         LinearLayout.LayoutParams p1 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         p1.topMargin = dp(10);
         box.addView(emptyTitle, p1);
-        emptySub = tv("电脑端把文件拖到屏幕右边缘的「余」拖拽条，所有设备都会看到", 11.5f, SUB, false);
+        emptySub = tv("点上方「发送到电脑」把本机图片/文件发给电脑，或把文件拖到电脑屏幕右边缘的「余」拖拽条；附近互传收到的文件也会出现在这里", 11.5f, SUB, false);
         emptySub.setGravity(Gravity.CENTER);
         LinearLayout.LayoutParams p2 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         p2.topMargin = dp(5);
@@ -345,7 +491,9 @@ public class DropLibraryActivity extends Activity {
                 if (live != null) {
                     try { sp.edit().putString(K_CACHE, live.toString()).apply(); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:cache", t); }
                 }
-                final JSONObject data = live != null ? live : readCache();
+                // 电脑不在线也显示本机 Download/余白投送 的文件（含附近互传刚收到的），不让手机互传被电脑绑住
+                final JSONObject base = live != null ? live : readCache();
+                final JSONObject data = DropLibrary.withLocalFiles(DropLibraryActivity.this, base);
                 ui.post(new Runnable() {
                     @Override public void run() {
                         loading = false;
@@ -380,6 +528,8 @@ public class DropLibraryActivity extends Activity {
     }
 
     private void render(JSONObject data, boolean online, final String ip, final int port) {
+        pcOnline = online;
+        pcChecked = true;
         final JSONArray files = data == null ? null : data.optJSONArray("files");
         // 本机已发起删除、还没同步到电脑的文件先不显示（离线删除后不会从旧缓存里冒出来）
         final Set<String> pending = new HashSet<>(DropLibrary.pendingList(this));
@@ -400,12 +550,13 @@ public class DropLibraryActivity extends Activity {
         lastSig = sig;
 
         if (!online) {
-            baseHintText = "电脑不在线 · 显示上次同步的列表（删除会先记下，连上电脑后自动同步）";
+            baseHintText = "电脑不在线 · 显示本机与上次同步的列表 · 连上电脑后可发送到电脑，附近互传仍可用";
             baseHintColor = AMBER;
         } else {
-            baseHintText = "共 " + count + " 个文件 · 点击打开 · 右上角「多选」或长按可批量删除";
+            baseHintText = "共 " + count + " 个文件 · 点击打开 · 右上角「多选」或长按可发送/批量删除（电脑 / 附近设备）";
             baseHintColor = SUB;
         }
+        refreshPcUi();
 
         list.removeAllViews();
         rowOrder.clear();
@@ -499,6 +650,7 @@ public class DropLibraryActivity extends Activity {
         final boolean hasThumb = f.optBoolean("has_thumb", false) && "image".equals(kind);
         final boolean sensitive = f.optBoolean("sensitive", false);
         final boolean local = DropLibrary.isLocal(this, fid);
+        final boolean localOnly = DropLibrary.isLocalOnlyFid(fid);
 
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
@@ -556,9 +708,13 @@ public class DropLibraryActivity extends Activity {
                 iv.setTag(fid);
                 io.execute(new Runnable() {
                     @Override public void run() {
-                        final byte[] jpg = DropLibrary.fetchThumb(DropLibraryActivity.this, ip, port, fid);
-                        if (jpg == null) return;
-                        final Bitmap bm = BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+                        final Bitmap bm;
+                        if (local) {
+                            bm = DropLibrary.localThumb(DropLibraryActivity.this, fid);
+                        } else {
+                            final byte[] jpg = DropLibrary.fetchThumb(DropLibraryActivity.this, ip, port, fid);
+                            bm = jpg == null ? null : BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
+                        }
                         if (bm == null) return;
                         THUMBS.put(fid, bm);
                         ui.post(new Runnable() {
@@ -599,7 +755,9 @@ public class DropLibraryActivity extends Activity {
         String tgt = f.optString("target_name", "");
         String targetIp = f.optString("target", "");
         String tgtLabel = tgt.isEmpty() ? (targetIp.isEmpty() ? "全部设备" : targetIp) : tgt;
-        String sync = local ? "本机已存 · Download/余白投送" : ("在 " + tgtLabel + " · 点开时拉回本机");
+        String sync = localOnly
+                ? "仅本机 · Download/余白投送"
+                : (local ? "本机已存 · Download/余白投送" : ("在 " + tgtLabel + " · 点开时拉回本机"));
         TextView syncView = tv(sync, 10.8f, local ? ACC : SUB, false);
         syncView.setPadding(0, dp(2), 0, 0);
         syncView.setSingleLine(true);
@@ -626,7 +784,7 @@ public class DropLibraryActivity extends Activity {
         LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dp(52), ViewGroup.LayoutParams.WRAP_CONTENT);
         dlp.topMargin = dp(6);
         delBtn.setOnClickListener(new View.OnClickListener() {
-            @Override public void onClick(View v) { confirmDelete(fid, name, local, ip, port); }
+            @Override public void onClick(View v) { confirmDelete(fid, name, local, localOnly, ip, port); }
         });
         acts.addView(delBtn, dlp);
         rowActs.put(fid, acts);
@@ -689,8 +847,8 @@ public class DropLibraryActivity extends Activity {
         if (selectionMode) {
             backBtn.setText("取消");
             titleView.setText(selected.isEmpty() ? "选择文件" : "已选 " + selected.size() + " 项");
-            subView.setText("点击文件勾选 / 取消 · 批量删除会同步到所有设备");
-            hint.setText("已选 " + selected.size() + " / " + rowOrder.size() + " 项 · 点「删除所选」批量同步删除");
+            subView.setText("点击文件勾选 / 取消 · 可发送到电脑或附近设备，也可批量同步删除");
+            hint.setText("已选 " + selected.size() + " / " + rowOrder.size() + " 项 · 点「发送到设备」给附近手机/电脑，或「删除所选」同步删除");
             hint.setTextColor(selected.isEmpty() ? SUB : TXT);
             multiBtn.setVisibility(View.GONE);
             refreshBtn.setVisibility(View.GONE);
@@ -701,10 +859,13 @@ public class DropLibraryActivity extends Activity {
             deleteSelBtn.setEnabled(!selected.isEmpty());
             deleteSelBtn.setAlpha(selected.isEmpty() ? 0.45f : 1f);
             deleteSelBtn.setText(selected.isEmpty() ? "删除所选" : "删除所选（" + selected.size() + "）");
+            sendSelBtn.setEnabled(!selected.isEmpty());
+            sendSelBtn.setAlpha(selected.isEmpty() ? 0.45f : 1f);
+            sendSelBtn.setText(selected.isEmpty() ? "发送到设备" : "发送到设备（" + selected.size() + "）");
         } else {
             backBtn.setText("‹ 返回");
             titleView.setText("共享文件夹");
-            subView.setText("电脑 · 手机 · 平板共用一份 · 删除一处，其它设备静默同步");
+            subView.setText("电脑 · 手机 · 平板共用一份 · 删除一处，其它余白设备静默同步 · 支持发送到电脑/附近互传");
             multiBtn.setVisibility(rowOrder.isEmpty() ? View.GONE : View.VISIBLE);
             refreshBtn.setVisibility(View.VISIBLE);
             selAllBtn.setVisibility(View.GONE);
@@ -731,11 +892,11 @@ public class DropLibraryActivity extends Activity {
         }
         if (ids.size() > shown) names.append("… 等共 ").append(ids.size()).append(" 个文件\n");
         String msg = "将删除以下 " + ids.size() + " 个文件：\n" + names
-                + "\n会从电脑、手机和平板的共享文件夹里同步删除。\n\n"
-                + "只有这台设备显示提醒，其它设备静默删除；本机 Download/余白投送 里的副本也会删掉，不可恢复。";
+                + "\n共享库文件会从电脑、手机和平板的共享文件夹里同步删除，只有这台设备显示提醒；"
+                + "「仅本机」文件只删本机 Download/余白投送 副本，不影响其它设备。删除后不可恢复。";
         try {
             new AlertDialog.Builder(this)
-                    .setTitle("删除 " + ids.size() + " 个共享文件？")
+                    .setTitle("删除 " + ids.size() + " 个文件？")
                     .setMessage(msg)
                     .setNegativeButton("取消", null)
                     .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
@@ -753,10 +914,15 @@ public class DropLibraryActivity extends Activity {
         if (fids == null || fids.isEmpty()) return;
         io.execute(new Runnable() {
             @Override public void run() {
-                int synced = 0, failed = 0;
+                int synced = 0, failed = 0, localDel = 0;
                 boolean offline = false;
                 // 先逐个删本机副本并记待同步队列；电脑在线时顺序上报，一旦失败就把剩余留在队列
                 for (String fid : fids) {
+                    if (DropLibrary.isLocalOnlyFid(fid)) {
+                        DropLibrary.deleteLocalOnly(DropLibraryActivity.this, fid);
+                        localDel++;
+                        continue;
+                    }
                     DropLibrary.deleteLocalAndQueue(DropLibraryActivity.this, fid);
                     if (!offline) {
                         boolean sent = DropLibrary.requestDelete(DropLibraryActivity.this, ip, port, fid);
@@ -773,13 +939,14 @@ public class DropLibraryActivity extends Activity {
                 }
                 DropFlash.wakePollFromLibrary();
                 final int total = fids.size();
-                final int fs = synced, ff = failed;
+                final int fs = synced, ff = failed, fl = localDel;
                 ui.post(new Runnable() {
                     @Override public void run() {
                         if (isFinishing() || isDestroyed()) return;
                         selectionMode = false;
                         selected.clear();
-                        if (ff == 0) toast("已删除 " + total + " 个文件 · 其它设备已同步静默删除");
+                        if (ff == 0 && fs == 0) toast("已删除 " + fl + " 个本机文件");
+                        else if (ff == 0) toast("已删除 " + total + " 个文件 · 其它余白设备已同步静默删除");
                         else if (fs == 0) toast("已删除 " + total + " 个文件 · 连上电脑后会同步到其它设备");
                         else toast("已删除 " + fs + " 个 · 其余 " + ff + " 个连上电脑后同步");
                         lastSig = "";
@@ -820,6 +987,10 @@ public class DropLibraryActivity extends Activity {
     }
 
     private void openUri(Uri uri, String name) {
+        if (ApkInstall.isApk(name)) {
+            ApkInstall.start(this, uri, name);
+            return;
+        }
         Intent i = new Intent(Intent.ACTION_VIEW);
         i.setDataAndType(uri, mimeOf(name));
         i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
@@ -871,16 +1042,19 @@ public class DropLibraryActivity extends Activity {
         });
     }
 
-    private void confirmDelete(final String fid, final String name, final boolean local, final String ip, final int port) {
+    private void confirmDelete(final String fid, final String name, final boolean local, final boolean localOnly, final String ip, final int port) {
         try {
+            String msg = localOnly
+                    ? "「" + name + "」是仅本机文件，只会删除本机 Download/余白投送 里的副本，不影响其它设备，不可恢复。"
+                    : "「" + name + "」会从电脑、手机和平板的共享文件夹里同步删除。\n\n"
+                    + "只有这台设备显示提醒，其它设备静默删除；本机 Download/余白投送 里的副本也会删掉，不可恢复。";
             new AlertDialog.Builder(this)
-                    .setTitle("删除共享文件？")
-                    .setMessage("「" + name + "」会从电脑、手机和平板的共享文件夹里同步删除。\n\n"
-                            + "只有这台设备显示提醒，其它设备静默删除；本机 Download/余白投送 里的副本也会删掉，不可恢复。")
+                    .setTitle(localOnly ? "删除本机文件？" : "删除共享文件？")
+                    .setMessage(msg)
                     .setNegativeButton("取消", null)
                     .setPositiveButton("删除", new android.content.DialogInterface.OnClickListener() {
                         @Override public void onClick(android.content.DialogInterface d, int which) {
-                            doDelete(fid, name, local, ip, port);
+                            doDelete(fid, name, local, localOnly, ip, port);
                         }
                     })
                     .show();
@@ -889,9 +1063,22 @@ public class DropLibraryActivity extends Activity {
         }
     }
 
-    private void doDelete(final String fid, final String name, final boolean local, final String ip, final int port) {
+    private void doDelete(final String fid, final String name, final boolean local, final boolean localOnly, final String ip, final int port) {
         io.execute(new Runnable() {
             @Override public void run() {
+                if (localOnly) {
+                    DropLibrary.deleteLocalOnly(DropLibraryActivity.this, fid);
+                    DropFlash.wakePollFromLibrary();
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            if (isFinishing() || isDestroyed()) return;
+                            toast("已删除本机文件「" + name + "」");
+                            lastSig = "";
+                            loadLibrary(true);
+                        }
+                    });
+                    return;
+                }
                 // 先删本机副本 + 记待同步删除，再立刻上报电脑；电脑不在线时留在队列里，连上就补报
                 DropLibrary.deleteLocalAndQueue(DropLibraryActivity.this, fid);
                 boolean sent = DropLibrary.requestDelete(DropLibraryActivity.this, ip, port, fid);
@@ -910,5 +1097,582 @@ public class DropLibraryActivity extends Activity {
                 });
             }
         });
+    }
+
+    // ------------------------------------------------------------------ 发送到电脑（余白投送共享库）
+
+    private String pcDisplayName() {
+        String n = sp == null ? "" : sp.getString(DropFlash.K_NAME, "");
+        if (n == null || n.trim().isEmpty()) n = "电脑";
+        return n.trim();
+    }
+
+    private void refreshPcUi() {
+        if (pcBar == null || pcState == null || pcSendBtn == null || isFinishing() || isDestroyed()) return;
+        boolean online = pcOnline && !DropLibrary.serverIp(this).isEmpty();
+        if (!pcChecked) {
+            pcState.setText("电脑 · 正在连接…");
+            pcState.setTextColor(SUB);
+            pcSub.setText("图片 / 文件可发送到电脑共享文件夹");
+            pcSub.setTextColor(SUB);
+            pcBar.setBackground(bg(CARD, STROKE, dp(1), 10));
+            pcSendBtn.setText("发送到电脑");
+            pcSendBtn.setTextColor(ACC);
+            pcSendBtn.setBackground(bg(CARD_2, STROKE, dp(1), 8));
+            return;
+        }
+        if (!online) {
+            pcState.setText("电脑 · 未连接");
+            pcState.setTextColor(AMBER);
+            pcSub.setText("确认电脑打开机场流量管家并连同一个 Wi-Fi");
+            pcSub.setTextColor(SUB);
+            pcBar.setBackground(bg(CARD, STROKE, dp(1), 10));
+            pcSendBtn.setText("发送到电脑");
+            pcSendBtn.setTextColor(ACC);
+            pcSendBtn.setBackground(bg(CARD_2, STROKE, dp(1), 8));
+            return;
+        }
+        String nm = pcDisplayName();
+        pcState.setText("电脑 · " + ("电脑".equals(nm) ? "电脑在线（余白投送）" : nm + " 在线（余白投送）"));
+        pcState.setTextColor(ACC);
+        pcSub.setText("图片 / 文件存入电脑「图片」共享文件夹");
+        pcSub.setTextColor(SUB);
+        pcBar.setBackground(bg(0xFF12201B, 0x553FBF90, dp(1), 10));
+        pcSendBtn.setText(pcUploading ? "发送中…" : "发送到电脑");
+        pcSendBtn.setTextColor(0xFF062016);
+        pcSendBtn.setBackground(bg(ACC, 0, 0, 8));
+    }
+
+    private boolean ensurePcForSend() {
+        if (pcUploading) {
+            toast("正在发送到电脑，请稍候…");
+            return false;
+        }
+        if (!pcOnline || DropLibrary.serverIp(this).isEmpty()) {
+            toast("电脑不在线：请确认电脑已打开机场流量管家，并与手机连同一个 Wi-Fi");
+            lastSig = "";
+            loadLibrary(true);
+            refreshPcUi();
+            return false;
+        }
+        return true;
+    }
+
+    private void pickFilesForPc() {
+        if (!ensurePcForSend()) return;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(i, REQ_PICK_FILES_PC);
+        } catch (Throwable t) {
+            Logs.w("DropLibraryActivity", "open pc picker fail: " + t);
+            toast("没有可用的文件选择器");
+        }
+    }
+
+    private String uploadErrorText(Throwable t) {
+        String m = t == null ? "" : t.getMessage();
+        if (m == null) m = "";
+        if (m.contains("Failed to connect") || m.contains("Connection refused") || m.contains("ECONNREFUSED")) {
+            return "电脑不在线";
+        }
+        if (m.contains("timeout") || m.contains("timed out")) return "连接电脑超时";
+        if (m.contains("Unable to resolve host")) return "找不到电脑地址";
+        if (m.trim().isEmpty()) m = t.getClass().getSimpleName();
+        return m;
+    }
+
+    /**
+     * 把一组 Uri 逐个上传到电脑共享库。names 可为 null（上传时按 Uri 查显示名）；
+     * mapLocal=true 时上传成功后把返回 fid 绑回本机原件 Uri（仅用于 Download/余白投送 里的本机文件）。
+     */
+    private void uploadUrisToPc(final List<Uri> uris, final List<String> names, final boolean mapLocal) {
+        if (uris == null || uris.isEmpty() || isFinishing() || isDestroyed()) return;
+        if (!ensurePcForSend()) return;
+        final String ip = DropLibrary.serverIp(this);
+        final int port = DropLibrary.serverPort(this);
+        final String targetName = pcDisplayName();
+        final int total = uris.size();
+        final List<Uri> uriList = new ArrayList<>(uris);
+        final List<String> nameList = names == null ? null : new ArrayList<>(names);
+        final TextView msgView = tv("正在准备…", 13f, TXT, false);
+        msgView.setMaxLines(5);
+        msgView.setLineSpacing(dp(2), 1.0f);
+        final ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        bar.setMax(1000);
+        bar.setProgress(0);
+        bar.setIndeterminate(true);
+        try {
+            bar.setProgressTintList(ColorStateList.valueOf(ACC));
+            bar.setIndeterminateTintList(ColorStateList.valueOf(ACC));
+        } catch (Throwable t) { Logs.once("DropLibraryActivity.java:pcBarTint", t); }
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        int pad = dp(20);
+        box.setPadding(pad, dp(8), pad, dp(2));
+        box.addView(msgView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = dp(10);
+        box.addView(bar, blp);
+        final AlertDialog dlg;
+        try {
+            dlg = new AlertDialog.Builder(this)
+                    .setTitle("发送到电脑「" + targetName + "」")
+                    .setView(box)
+                    .setCancelable(false)
+                    .create();
+            pcDialog = dlg;
+            dlg.show();
+        } catch (Throwable t) {
+            Logs.once("DropLibraryActivity.java:pcDlgShow", t);
+            return;
+        }
+        pcUploading = true;
+        refreshPcUi();
+        sendIo.execute(new Runnable() {
+            @Override public void run() {
+                int ok = 0;
+                String firstErr = "";
+                for (int i = 0; i < uriList.size(); i++) {
+                    final int idx = i + 1;
+                    final Uri u = uriList.get(i);
+                    final String preferred = nameList != null && i < nameList.size() ? nameList.get(i) : null;
+                    try {
+                        JSONObject res = DropLibrary.uploadToPc(DropLibraryActivity.this, ip, port, u, preferred,
+                                idx, total, new DropLibrary.UploadProgress() {
+                            @Override public void onProgress(final int index, final int totalCount, final String name,
+                                                              final long sent, final long totalBytes) {
+                                final int pct = totalBytes <= 0 ? 0 : (int) Math.max(0, Math.min(100, sent * 100 / totalBytes));
+                                ui.post(new Runnable() {
+                                    @Override public void run() {
+                                        if (!dlg.isShowing() || isFinishing() || isDestroyed()) return;
+                                        String shown = name == null ? "文件" : name;
+                                        if (shown.length() > 34) shown = shown.substring(0, 32) + "…";
+                                        msgView.setText("正在发送 " + index + " / " + totalCount + "\n" + shown + "\n"
+                                                + fmtSize(sent) + " / " + fmtSize(totalBytes) + " · " + pct + "%");
+                                        bar.setIndeterminate(false);
+                                        bar.setProgress(pct * 10);
+                                    }
+                                });
+                            }
+                        });
+                        ok++;
+                        if (mapLocal) {
+                            String nfid = res == null ? "" : res.optString("fid", "");
+                            String savedName = res == null ? "" : res.optString("name", "");
+                            if (!nfid.isEmpty()) {
+                                String localName = preferred != null && !preferred.trim().isEmpty() ? preferred : savedName;
+                                DropLibrary.recordLocal(DropLibraryActivity.this, nfid, u, localName);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        if (firstErr.isEmpty()) firstErr = uploadErrorText(t);
+                        Logs.w("DropLibraryActivity", "upload pc fail #" + idx + ": " + t);
+                    }
+                }
+                final int okCount = ok;
+                final String errText = firstErr;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        pcUploading = false;
+                        try { if (dlg.isShowing()) dlg.dismiss(); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:pcDlgDismiss", t); }
+                        if (isFinishing() || isDestroyed()) return;
+                        if (okCount == total) {
+                            toast("已发送 " + okCount + " 个文件到电脑「" + targetName + "」");
+                        } else if (okCount > 0) {
+                            toast("已发送 " + okCount + " 个文件到电脑，另有 " + (total - okCount) + " 个失败：" + errText);
+                        } else {
+                            toast("发送到电脑失败：" + (errText.isEmpty() ? "请重试" : errText));
+                        }
+                        if (okCount > 0) {
+                            lastSig = "";
+                            loadLibrary(true);
+                        }
+                        refreshPcUi();
+                    }
+                });
+            }
+        });
+    }
+
+    // ------------------------------------------------------------------ 附近互传（LocalSend v2 兼容）
+
+    private void refreshNearbyUi() {
+        if (nearbyState == null || isFinishing() || isDestroyed()) return;
+        refreshPcUi();
+        try {
+            if (!LocalSend.isRunning()) {
+                nearbyState.setText("附近互传 · 未开启（先去设置打开「余白投送」）");
+                nearbyState.setTextColor(AMBER);
+                return;
+            }
+            List<LocalSend.Peer> ps = LocalSend.peers();
+            if (ps.isEmpty()) {
+                nearbyState.setText("附近互传 · 正在查找附近手机/平板…（电脑用上方「发送到电脑」）");
+                nearbyState.setTextColor(SUB);
+                return;
+            }
+            StringBuilder names = new StringBuilder();
+            int max = Math.min(ps.size(), 2);
+            for (int i = 0; i < max; i++) {
+                if (i > 0) names.append(" · ");
+                names.append(ps.get(i).displayName());
+            }
+            if (ps.size() > max) names.append(" 等");
+            nearbyState.setText("附近互传 · " + ps.size() + " 台在线 · " + names);
+            nearbyState.setTextColor(ACC);
+        } catch (Throwable t) {
+            Logs.once("DropLibraryActivity.java:nearbyUi", t);
+        }
+    }
+
+    private String peersSummary(List<LocalSend.Peer> ps) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < ps.size(); i++) {
+            LocalSend.Peer p = ps.get(i);
+            if (i > 0) sb.append('\n');
+            sb.append(i + 1).append(". ").append(p.displayName());
+            String model = p.deviceModel == null ? "" : p.deviceModel.trim();
+            if (!model.isEmpty() && !model.equalsIgnoreCase(p.displayName())) sb.append("（").append(model).append("）");
+            sb.append("\n   ").append(p.host).append(":").append(p.port).append(" · ").append("https".equalsIgnoreCase(p.protocol) ? "HTTPS" : "HTTP");
+        }
+        return sb.toString();
+    }
+
+    private void showNearbyDialog() {
+        try { LocalSend.start(this); LocalSend.scan(this); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:nearbyStart", t); }
+        final List<LocalSend.Peer> ps = LocalSend.peers();
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        if (!LocalSend.isRunning()) {
+            b.setTitle("附近互传未开启");
+            b.setMessage("请先在 设置 → 系统与权限 打开「余白投送」，附近互传服务会一起启动。");
+            b.setPositiveButton("知道了", null);
+        } else if (ps.isEmpty()) {
+            b.setTitle("附近互传");
+            b.setMessage("还没有发现附近设备。\n\n请确认：\n· 两台设备连同一个 Wi-Fi（不能是访客隔离/AP 隔离）\n· 对方也打开了余白投送或 LocalSend\n· 手机没有关闭余白的局域网权限\n· 要发给电脑：请直接用页面上的「发送到电脑」（电脑不加入附近互传）\n\n点「重新扫描」再找一次；也会用组播 + 广播双通道查找。");
+            b.setPositiveButton("发送文件", new android.content.DialogInterface.OnClickListener() {
+                @Override public void onClick(android.content.DialogInterface d, int which) { pickFilesForSend(); }
+            });
+            b.setNeutralButton("重新扫描", new android.content.DialogInterface.OnClickListener() {
+                @Override public void onClick(android.content.DialogInterface d, int which) {
+                    try { LocalSend.scan(DropLibraryActivity.this); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:rescan", t); }
+                    ui.postDelayed(new Runnable() { @Override public void run() { showNearbyDialog(); } }, 700);
+                }
+            });
+            b.setNegativeButton("关闭", null);
+        } else {
+            b.setTitle("附近互传 · " + ps.size() + " 台设备");
+            b.setMessage(peersSummary(ps) + "\n\n点「发送文件」选文件后再选设备；接收方首次会弹确认，之后自动接收。\n发电脑请直接用页面上的「发送到电脑」。");
+            b.setPositiveButton("发送文件", new android.content.DialogInterface.OnClickListener() {
+                @Override public void onClick(android.content.DialogInterface d, int which) { pickFilesForSend(); }
+            });
+            b.setNeutralButton("重新扫描", new android.content.DialogInterface.OnClickListener() {
+                @Override public void onClick(android.content.DialogInterface d, int which) {
+                    try { LocalSend.scan(DropLibraryActivity.this); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:rescan2", t); }
+                    ui.postDelayed(new Runnable() { @Override public void run() { showNearbyDialog(); } }, 700);
+                }
+            });
+            b.setNegativeButton("关闭", null);
+        }
+        openDialog = b.show();
+    }
+
+    private void pickFilesForSend() {
+        try {
+            LocalSend.start(this);
+            LocalSend.scan(this);
+        } catch (Throwable t) {
+            Logs.once("DropLibraryActivity.java:pickStart", t);
+        }
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+        i.addCategory(Intent.CATEGORY_OPENABLE);
+        i.setType("*/*");
+        i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            startActivityForResult(i, REQ_PICK_FILES);
+        } catch (Throwable t) {
+            Logs.w("DropLibraryActivity", "open picker fail: " + t);
+            toast("没有可用的文件选择器");
+        }
+    }
+
+    private String pcTargetLabel() {
+        String nm = pcDisplayName();
+        return ("电脑".equals(nm) ? "电脑" : "电脑（" + nm + "）") + " · 余白投送（直接进共享文件夹）";
+    }
+
+    /** 选好要发的文件后选目标（电脑 + 附近设备）；attempt 用于等扫描结果（0→1→2）。 */
+    private void chooseDevicePicker(final List<Uri> uris, final int attempt) {
+        if (uris == null || uris.isEmpty() || isFinishing() || isDestroyed()) return;
+        final List<LocalSend.Peer> ps = LocalSend.peers();
+        final boolean pcOk = pcOnline && !DropLibrary.serverIp(this).isEmpty();
+        if (ps.isEmpty() && !pcOk) {
+            if (attempt < 2) {
+                if (attempt == 0) toast("正在查找附近设备…");
+                try { LocalSend.scan(this); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:pickScanWait", t); }
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() { chooseDevicePicker(uris, attempt + 1); }
+                }, 700);
+                return;
+            }
+            AlertDialog.Builder b = new AlertDialog.Builder(this);
+            b.setTitle("没有发现可发送的设备");
+            b.setMessage("请确认：\n· 电脑已打开机场流量管家并与本机在同一个 Wi-Fi（可直接用页面上的「发送到电脑」）\n· 附近手机 / 平板也开启了余白投送（或装了 LocalSend），并与本机在同一个 Wi-Fi\n\n选中的 " + uris.size() + " 个文件会保留，重新扫描后可直接发送。");
+            b.setPositiveButton("重新扫描", new android.content.DialogInterface.OnClickListener() {
+                @Override public void onClick(android.content.DialogInterface d, int which) {
+                    try { LocalSend.scan(DropLibraryActivity.this); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:pickScan2", t); }
+                    ui.postDelayed(new Runnable() {
+                        @Override public void run() { chooseDevicePicker(uris, 1); }
+                    }, 700);
+                }
+            });
+            b.setNegativeButton("取消", null);
+            openDialog = b.show();
+            return;
+        }
+        final int base = pcOk ? 1 : 0;
+        final String[] labels = new String[base + ps.size()];
+        if (pcOk) labels[0] = pcTargetLabel();
+        for (int i = 0; i < ps.size(); i++) {
+            LocalSend.Peer p = ps.get(i);
+            labels[base + i] = p.displayName() + " · " + p.host + ":" + p.port;
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle("发送 " + uris.size() + " 个文件到…");
+        b.setItems(labels, new android.content.DialogInterface.OnClickListener() {
+            @Override public void onClick(android.content.DialogInterface d, int which) {
+                if (pcOk && which == 0) uploadUrisToPc(uris, null, false);
+                else startSend(uris, ps.get(which - base), "");
+            }
+        });
+        b.setNegativeButton("取消", null);
+        openDialog = b.show();
+    }
+
+    private void sendSelectedToNearby() {
+        if (selected.isEmpty()) return;
+        if (pcUploading) {
+            toast("正在发送到电脑，请稍候…");
+            return;
+        }
+        final List<String> fids = new ArrayList<>(selected);
+        try { LocalSend.start(this); LocalSend.scan(this); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:selSendStart", t); }
+        chooseSelectedTarget(fids, 0);
+    }
+
+    /** 多选发送先选目标：电脑排第一，其次附近互传设备。 */
+    private void chooseSelectedTarget(final List<String> fids, final int attempt) {
+        if (fids == null || fids.isEmpty() || isFinishing() || isDestroyed()) return;
+        final List<LocalSend.Peer> ps = LocalSend.peers();
+        final boolean pcOk = pcOnline && !DropLibrary.serverIp(this).isEmpty();
+        if (ps.isEmpty() && !pcOk) {
+            if (attempt < 2) {
+                if (attempt == 0) toast("正在查找附近设备…");
+                try { LocalSend.scan(this); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:selScanWait", t); }
+                ui.postDelayed(new Runnable() {
+                    @Override public void run() { chooseSelectedTarget(fids, attempt + 1); }
+                }, 700);
+                return;
+            }
+            AlertDialog.Builder b = new AlertDialog.Builder(this);
+            b.setTitle("没有发现可发送的设备");
+            b.setMessage("请确认：\n· 电脑已打开机场流量管家并与本机在同一个 Wi-Fi（可直接用页面上的「发送到电脑」）\n· 附近手机 / 平板也开启了余白投送（或装了 LocalSend），并与本机在同一个 Wi-Fi\n\n选中的 " + fids.size() + " 个文件仍保持勾选，可稍后再发。");
+            b.setPositiveButton("重新扫描", new android.content.DialogInterface.OnClickListener() {
+                @Override public void onClick(android.content.DialogInterface d, int which) {
+                    try { LocalSend.scan(DropLibraryActivity.this); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:selScan2", t); }
+                    ui.postDelayed(new Runnable() {
+                        @Override public void run() { chooseSelectedTarget(fids, 1); }
+                    }, 700);
+                }
+            });
+            b.setNegativeButton("取消", null);
+            openDialog = b.show();
+            return;
+        }
+        final int base = pcOk ? 1 : 0;
+        final String[] labels = new String[base + ps.size()];
+        if (pcOk) labels[0] = pcTargetLabel();
+        for (int i = 0; i < ps.size(); i++) {
+            LocalSend.Peer p = ps.get(i);
+            labels[base + i] = p.displayName() + " · " + p.host + ":" + p.port;
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(this);
+        b.setTitle("发送 " + fids.size() + " 个文件到…");
+        b.setItems(labels, new android.content.DialogInterface.OnClickListener() {
+            @Override public void onClick(android.content.DialogInterface d, int which) {
+                if (pcOk && which == 0) sendSelectedToPc(fids);
+                else sendSelectedToPeer(fids, ps.get(which - base));
+            }
+        });
+        b.setNegativeButton("取消", null);
+        openDialog = b.show();
+    }
+
+    private void sendSelectedToPc(final List<String> fids) {
+        if (fids == null || fids.isEmpty()) return;
+        if (!ensurePcForSend()) return;
+        final List<Uri> uris = new ArrayList<>();
+        final List<String> names = new ArrayList<>();
+        int already = 0;
+        int missing = 0;
+        for (String fid : fids) {
+            String nm = nameByFid.get(fid);
+            if (nm == null || nm.trim().isEmpty()) nm = "文件";
+            // 共享库里已有的 fid 原件本来就在电脑，不重复上传；只发本机独有文件
+            if (!DropLibrary.isLocalOnlyFid(fid)) {
+                already++;
+                continue;
+            }
+            String[] ref = DropLibrary.localRef(this, fid);
+            if (ref != null && ref.length > 0 && ref[0] != null && !ref[0].isEmpty()
+                    && DropLibrary.uriExists(this, ref[0])) {
+                String localName = ref.length > 1 && ref[1] != null && !ref[1].trim().isEmpty() ? ref[1] : nm;
+                uris.add(Uri.parse(ref[0]));
+                names.add(localName);
+            } else {
+                missing++;
+            }
+        }
+        if (uris.isEmpty()) {
+            if (already > 0 && missing == 0) toast("选中的文件已在电脑共享文件夹里，不需要重复发送");
+            else if (already > 0) toast(already + " 个文件已在电脑共享文件夹里，其余不在本机无法发送");
+            else toast("选中的文件不在本机，无法发送到电脑");
+            return;
+        }
+        uploadUrisToPc(uris, names, true);
+    }
+
+    private void sendSelectedToPeer(final List<String> fids, final LocalSend.Peer peer) {
+        if (fids == null || fids.isEmpty() || peer == null) return;
+        final Map<String, String> names = new HashMap<>(nameByFid);
+        toast("正在准备 " + fids.size() + " 个文件…");
+        sendIo.execute(new Runnable() {
+            @Override public void run() {
+                final List<Uri> uris = new ArrayList<>();
+                int skipped = 0;
+                final String ip = DropLibrary.serverIp(DropLibraryActivity.this);
+                final int port = DropLibrary.serverPort(DropLibraryActivity.this);
+                for (String fid : fids) {
+                    String[] ref = DropLibrary.localRef(DropLibraryActivity.this, fid);
+                    if (ref != null && DropLibrary.uriExists(DropLibraryActivity.this, ref[0])) {
+                        uris.add(Uri.parse(ref[0]));
+                        continue;
+                    }
+                    // 共享库里别的设备收到的文件：先按电脑端接口拉回本机再发
+                    String nm = names.get(fid);
+                    if (nm == null) nm = "文件";
+                    Uri fetched = null;
+                    if (!DropLibrary.isLocalOnlyFid(fid) && !ip.isEmpty() && port > 0) {
+                        fetched = DropLibrary.fetchIntoLocal(DropLibraryActivity.this, ip, port, fid, nm);
+                    }
+                    if (fetched != null) uris.add(fetched);
+                    else skipped++;
+                }
+                final int sk = skipped;
+                ui.post(new Runnable() {
+                    @Override public void run() {
+                        if (isFinishing() || isDestroyed()) return;
+                        if (uris.isEmpty()) {
+                            toast("选中的文件不在本机，且电脑不在线，无法发送");
+                            return;
+                        }
+                        if (sk > 0) toast(sk + " 个文件不在本机且电脑离线，已跳过");
+                        startSend(uris, peer, "");
+                    }
+                });
+            }
+        });
+    }
+
+    private void startSend(final List<Uri> uris, final LocalSend.Peer peer, final String pin) {
+        if (uris == null || uris.isEmpty() || peer == null) return;
+        final AlertDialog dlg;
+        try {
+            dlg = new AlertDialog.Builder(this)
+                    .setTitle("发送到「" + peer.displayName() + "」")
+                    .setMessage("正在准备…")
+                    .setCancelable(false)
+                    .create();
+            sendDialog = dlg;
+            dlg.show();
+        } catch (Throwable t) {
+            Logs.once("DropLibraryActivity.java:sendDlgShow", t);
+            return;
+        }
+        sendIo.execute(new Runnable() {
+            @Override public void run() {
+                try {
+                    final int sent = LocalSend.send(DropLibraryActivity.this, peer, uris, pin, new LocalSend.Progress() {
+                        @Override public void onProgress(final int index, final int total, final String name, final long done, final long totalBytes) {
+                            ui.post(new Runnable() {
+                                @Override public void run() {
+                                    if (dlg.isShowing() && !isFinishing() && !isDestroyed()) {
+                                        dlg.setMessage("正在发送 " + index + " / " + total + "\n" + name + "\n" + fmtSize(done) + " / " + fmtSize(totalBytes));
+                                    }
+                                }
+                            });
+                        }
+                    });
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            try { if (dlg.isShowing()) dlg.dismiss(); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:sendDlgDismiss", t); }
+                            if (isFinishing() || isDestroyed()) return;
+                            toast(sent <= 0 ? "对方不需要这些文件" : ("已发送 " + sent + " 个文件到「" + peer.displayName() + "」"));
+                        }
+                    });
+                } catch (final LocalSend.PinRequiredException pe) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            try { if (dlg.isShowing()) dlg.dismiss(); } catch (Throwable t) { Logs.once("DropLibraryActivity.java:sendDlgDismiss2", t); }
+                            if (isFinishing() || isDestroyed()) return;
+                            promptPin(uris, peer);
+                        }
+                    });
+                } catch (final Throwable t) {
+                    ui.post(new Runnable() {
+                        @Override public void run() {
+                            try { if (dlg.isShowing()) dlg.dismiss(); } catch (Throwable t2) { Logs.once("DropLibraryActivity.java:sendDlgDismiss3", t2); }
+                            if (isFinishing() || isDestroyed()) return;
+                            String m = t.getMessage();
+                            if (m == null || m.isEmpty()) m = t.getClass().getSimpleName();
+                            toast("发送失败：" + m);
+                        }
+                    });
+                }
+            }
+        });
+    }
+
+    private void promptPin(final List<Uri> uris, final LocalSend.Peer peer) {
+        final EditText et = new EditText(this);
+        et.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        et.setHint("对方在设置里设置的附近互传 PIN");
+        et.setSingleLine(true);
+        int pad = dp(18);
+        FrameLayout wrap = new FrameLayout(this);
+        wrap.setPadding(pad, dp(6), pad, 0);
+        wrap.addView(et, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        try {
+            new AlertDialog.Builder(this)
+                    .setTitle("对方需要 PIN")
+                    .setMessage("「" + peer.displayName() + "」设置了附近互传 PIN，输入后才能接收。")
+                    .setView(wrap)
+                    .setNegativeButton("取消", null)
+                    .setPositiveButton("发送", new android.content.DialogInterface.OnClickListener() {
+                        @Override public void onClick(android.content.DialogInterface d, int which) {
+                            String pin = et.getText() == null ? "" : et.getText().toString().trim();
+                            if (pin.isEmpty()) {
+                                toast("PIN 不能为空");
+                                return;
+                            }
+                            startSend(uris, peer, pin);
+                        }
+                    })
+                    .show();
+        } catch (Throwable t) {
+            Logs.once("DropLibraryActivity.java:pinDlg", t);
+        }
     }
 }

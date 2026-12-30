@@ -1,33 +1,47 @@
 package com.yohaku.launcher;
 
 import android.content.ContentResolver;
+import android.content.ContentUris;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.database.Cursor;
+import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
 import android.provider.MediaStore;
+import android.provider.OpenableColumns;
+import android.util.Size;
 import android.widget.Toast;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
 
+import java.io.BufferedInputStream;
 import java.io.BufferedReader;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStream;
+import java.net.ConnectException;
 import java.net.HttpURLConnection;
+import java.net.SocketTimeoutException;
 import java.net.URL;
 import java.net.URLEncoder;
 import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * 余白投送 · 多设备共享文件夹（0.3.212）
@@ -105,7 +119,25 @@ public final class DropLibrary {
 
     /** 返回 {uriString, displayName}；没有映射返回 null。 */
     public static String[] localRef(Context c, String fid) {
-        if (fid == null || fid.isEmpty()) return null;
+        if (c == null || fid == null || fid.isEmpty()) return null;
+        if (fid.startsWith("local:")) {
+            long id;
+            try { id = Long.parseLong(fid.substring(6)); } catch (Throwable t) { return null; }
+            Cursor cur = null;
+            try {
+                Uri coll = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+                cur = c.getContentResolver().query(coll, new String[]{MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME},
+                        MediaStore.MediaColumns._ID + "=?", new String[]{String.valueOf(id)}, null);
+                if (cur == null || !cur.moveToFirst()) return null;
+                String name = cur.getString(1);
+                Uri uri = ContentUris.withAppendedId(coll, id);
+                return new String[]{uri.toString(), name == null ? "" : name};
+            } catch (Throwable t) {
+                return null;
+            } finally {
+                if (cur != null) try { cur.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:localRef", t); }
+            }
+        }
         synchronized (DropLibrary.class) {
             JSONObject o = localMap(c).optJSONObject(fid);
             if (o == null) return null;
@@ -115,8 +147,180 @@ public final class DropLibrary {
         }
     }
 
+    public static boolean isLocalOnlyFid(String fid) {
+        return fid != null && fid.startsWith("local:");
+    }
+
     public static boolean isLocal(Context c, String fid) {
         return localRef(c, fid) != null;
+    }
+
+    /** 本机文件（仅本机，不在共享库索引里）直接删 MediaStore 副本，不产生电脑端墓碑。 */
+    public static String deleteLocalOnly(Context c, String fid) {
+        if (!isLocalOnlyFid(fid)) return "";
+        String[] ref = localRef(c, fid);
+        if (ref == null) return "";
+        deleteMediaUri(c, ref[0]);
+        return ref[1] == null ? "" : ref[1];
+    }
+
+    private static String kindOf(String name, String mime) {
+        String m = mime == null ? "" : mime.toLowerCase(Locale.US);
+        String n = name == null ? "" : name.toLowerCase(Locale.US);
+        if (m.startsWith("image/") || n.matches(".*\\.(jpg|jpeg|png|gif|webp|bmp|heic|heif)$")) return "image";
+        if (m.startsWith("video/") || n.matches(".*\\.(mp4|m4v|mkv|mov|avi|webm)$")) return "video";
+        if (m.startsWith("audio/") || n.matches(".*\\.(mp3|wav|flac|aac|ogg|m4a)$")) return "audio";
+        if (m.contains("zip") || m.contains("rar") || m.contains("7z") || n.matches(".*\\.(zip|rar|7z|tar|gz)$")) return "archive";
+        if (m.startsWith("text/") || m.contains("pdf") || m.contains("word") || m.contains("excel") || m.contains("powerpoint")
+                || n.matches(".*\\.(txt|md|pdf|doc|docx|xls|xlsx|ppt|pptx|json|xml|csv)$")) return "doc";
+        return "file";
+    }
+
+    /**
+     * 列出本机 Download/余白投送 里的文件（含电脑端投送收到的、LocalSend 附近互传收到的）。
+     * 电脑不在线时也能在共享文件夹页看到并管理本机文件；能和共享库 fid 对上的沿用共享库 fid，
+     * 这样离线删除仍会进待同步队列，连上电脑后补报。
+     */
+    public static List<JSONObject> listLocalFiles(Context c) {
+        List<JSONObject> out = new ArrayList<>();
+        if (c == null) return out;
+        Map<String, String> uriToFid = new HashMap<>();
+        try {
+            JSONObject m = localMap(c);
+            Iterator<String> it = m.keys();
+            while (it.hasNext()) {
+                String fid = it.next();
+                JSONObject o = m.optJSONObject(fid);
+                if (o == null) continue;
+                String u = o.optString("uri", "");
+                if (!u.isEmpty()) uriToFid.put(u, fid);
+            }
+        } catch (Throwable t) {
+            Logs.once("DropLibrary.java:listLocalMap", t);
+        }
+        Cursor cur = null;
+        try {
+            String rel = Environment.DIRECTORY_DOWNLOADS + "/" + ALBUM_DIR + "/";
+            Uri coll = MediaStore.Downloads.EXTERNAL_CONTENT_URI;
+            cur = c.getContentResolver().query(coll, new String[]{
+                    MediaStore.MediaColumns._ID, MediaStore.MediaColumns.DISPLAY_NAME,
+                    MediaStore.MediaColumns.SIZE, MediaStore.MediaColumns.MIME_TYPE,
+                    MediaStore.MediaColumns.DATE_MODIFIED
+            }, MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?", new String[]{rel + "%"},
+                    MediaStore.MediaColumns.DATE_MODIFIED + " DESC");
+            if (cur == null) return out;
+            Set<String> usedFid = new HashSet<>();
+            while (cur.moveToNext()) {
+                long id = cur.getLong(0);
+                String name = cur.getString(1);
+                long size = cur.getLong(2);
+                String mime = cur.getString(3);
+                long mtime = cur.getLong(4);
+                if (name == null || name.isEmpty()) continue;
+                Uri uri = ContentUris.withAppendedId(coll, id);
+                String mapped = uriToFid.get(uri.toString());
+                String fid = mapped != null && !mapped.isEmpty() ? mapped : ("local:" + id);
+                if (!usedFid.add(fid)) continue;
+                String kind = kindOf(name, mime);
+                JSONObject f = new JSONObject();
+                try {
+                    f.put("fid", fid);
+                    f.put("name", name);
+                    f.put("size", size);
+                    f.put("kind", kind);
+                    f.put("mtime", mtime);
+                    f.put("has_thumb", "image".equals(kind));
+                    f.put("sensitive", false);
+                    f.put("target_name", "本机");
+                    f.put("target", "local");
+                    f.put("_uri", uri.toString());
+                    out.add(f);
+                } catch (Throwable t) {
+                    Logs.once("DropLibrary.java:listLocalObj", t);
+                }
+            }
+        } catch (Throwable t) {
+            Logs.once("DropLibrary.java:listLocal", t);
+        } finally {
+            if (cur != null) try { cur.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:listLocalClose", t); }
+        }
+        return out;
+    }
+
+    /** 合并电脑共享库列表 + 本机 Download/余白投送 里有但共享库列表没出现的文件。 */
+    public static JSONObject withLocalFiles(Context c, JSONObject data) {
+        JSONObject out = new JSONObject();
+        JSONArray files = new JSONArray();
+        Set<String> fids = new HashSet<>();
+        Set<String> nameSizes = new HashSet<>();
+        Map<String, String> fidByNameSize = new HashMap<>();
+        try {
+            if (data != null) {
+                Iterator<String> it = data.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    if ("files".equals(k)) continue;
+                    out.put(k, data.opt(k));
+                }
+            }
+            JSONArray src = data == null ? null : data.optJSONArray("files");
+            if (src != null) {
+                for (int i = 0; i < src.length(); i++) {
+                    JSONObject f = src.optJSONObject(i);
+                    if (f == null) continue;
+                    files.put(f);
+                    String fid = f.optString("fid", "");
+                    String ns = f.optString("name", "") + "\u0000" + f.optLong("size", -1);
+                    if (!fid.isEmpty()) fids.add(fid);
+                    nameSizes.add(ns);
+                    fidByNameSize.put(ns, fid);
+                }
+            }
+        } catch (Throwable t) {
+            Logs.once("DropLibrary.java:mergeHub", t);
+        }
+        int localAdded = 0;
+        for (JSONObject lf : listLocalFiles(c)) {
+            String fid = lf.optString("fid", "");
+            String ns = lf.optString("name", "") + "\u0000" + lf.optLong("size", -1);
+            if (fids.contains(fid)) continue;
+            if (nameSizes.contains(ns)) {
+                // 共享库里有同名同大小的条目但还没建立 fid→本机 Uri 映射（例如旧版投送留下的副本）：
+                // 补登记映射，让它直接显示为「本机已存」，电脑离线也能打开/删除同步
+                String sharedFid = fidByNameSize.get(ns);
+                String uri = lf.optString("_uri", "");
+                if (sharedFid != null && !sharedFid.isEmpty() && !uri.isEmpty()) {
+                    recordLocal(c, sharedFid, Uri.parse(uri), lf.optString("name", ""));
+                    fids.add(sharedFid);
+                }
+                continue;
+            }
+            files.put(lf);
+            fids.add(fid);
+            nameSizes.add(ns);
+            fidByNameSize.put(ns, fid);
+            localAdded++;
+        }
+        try {
+            out.put("ok", true);
+            out.put("files", files);
+            out.put("local_only", localAdded);
+        } catch (Throwable t) {
+            Logs.once("DropLibrary.java:mergeOut", t);
+        }
+        return out;
+    }
+
+    /** 本机下载目录里的图片缩略图（给共享文件夹页本机行/离线行用）。 */
+    public static Bitmap localThumb(Context c, String fid) {
+        String[] ref = localRef(c, fid);
+        if (ref == null) return null;
+        try {
+            return c.getContentResolver().loadThumbnail(Uri.parse(ref[0]), new Size(160, 160), null);
+        } catch (Throwable t) {
+            Logs.once("DropLibrary.java:localThumb", t);
+            return null;
+        }
     }
 
     /** 从映射里取走并返回 {uri,name}（不删 MediaStore 本身）。 */
@@ -600,6 +804,146 @@ public final class DropLibrary {
             if (out != null) try { out.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:fo", t); }
             if (in != null) try { in.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:fi", t); }
             if (conn != null) conn.disconnect();
+        }
+    }
+
+    /** 文件管理页「发送到电脑」：逐文件上传进度（index 从 1 开始）。 */
+    public interface UploadProgress {
+        void onProgress(int index, int total, String name, long sent, long totalBytes);
+    }
+
+    private static String queryDisplayName(Context c, Uri uri) {
+        Cursor cur = null;
+        try {
+            cur = c.getContentResolver().query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (cur != null && cur.moveToFirst() && !cur.isNull(0)) {
+                String v = cur.getString(0);
+                if (v != null && !v.trim().isEmpty()) return v.trim();
+            }
+        } catch (Throwable t) {
+            Logs.once("DropLibrary.java:qname", t);
+        } finally {
+            if (cur != null) try { cur.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:qnclose", t); }
+        }
+        String seg = uri.getLastPathSegment();
+        if (seg != null && !seg.trim().isEmpty()) {
+            int cut = seg.lastIndexOf('/');
+            if (cut >= 0) seg = seg.substring(cut + 1);
+            if (!seg.trim().isEmpty()) return seg.trim();
+        }
+        return "余白投送文件";
+    }
+
+    private static long querySize(Context c, Uri uri) {
+        Cursor cur = null;
+        try {
+            cur = c.getContentResolver().query(uri, new String[]{OpenableColumns.SIZE}, null, null, null);
+            if (cur != null && cur.moveToFirst() && !cur.isNull(0)) {
+                long v = cur.getLong(0);
+                if (v >= 0) return v;
+            }
+        } catch (Throwable t) {
+            Logs.once("DropLibrary.java:qsize", t);
+        } finally {
+            if (cur != null) try { cur.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:qsclose", t); }
+        }
+        return -1;
+    }
+
+    /**
+     * 文件管理页「发送到电脑」：把本机 Uri 上传到电脑共享库（POST /api/library/upload）。
+     * 返回电脑端 JSON（含 fid/name/size）；失败抛 IOException，message 可直接给用户看。
+     */
+    public static JSONObject uploadToPc(Context c, String ip, int port, Uri uri, String preferredName,
+                                        int index, int total, UploadProgress progress) throws Exception {
+        if (c == null || uri == null) throw new IOException("没有选择文件");
+        if (ip == null || ip.isEmpty() || port <= 0) throw new IOException("电脑不在线");
+        String name = preferredName == null ? "" : preferredName.trim();
+        if (name.isEmpty()) name = queryDisplayName(c, uri);
+        long size = querySize(c, uri);
+        File tmp = null;
+        InputStream raw = null;
+        InputStream in = null;
+        OutputStream out = null;
+        HttpURLConnection conn = null;
+        try {
+            raw = c.getContentResolver().openInputStream(uri);
+            if (raw == null) throw new IOException("打不开这个文件");
+            if (size < 0) {
+                // 少数文件选择器不给 SIZE：先拷到 App cache 取得长度，保证电脑端能按 Content-Length 接收
+                tmp = File.createTempFile("yh_upload_", ".tmp", c.getCacheDir());
+                FileOutputStream fo = new FileOutputStream(tmp);
+                try {
+                    byte[] buf = new byte[128 * 1024];
+                    int n;
+                    while ((n = raw.read(buf)) > 0) fo.write(buf, 0, n);
+                    fo.flush();
+                } finally {
+                    try { fo.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:uptmpclose", t); }
+                }
+                try { raw.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:uprawclose", t); }
+                raw = null;
+                size = tmp.length();
+                in = new BufferedInputStream(new FileInputStream(tmp));
+            } else {
+                in = new BufferedInputStream(raw);
+                raw = null;
+            }
+            if (size <= 0) throw new IOException("空文件不能发送");
+            final String finalName = name;
+            final long finalSize = size;
+            if (progress != null) {
+                try { progress.onProgress(index, total, finalName, 0, finalSize); } catch (Throwable t) { Logs.once("DropLibrary.java:upcb0", t); }
+            }
+            String url = "http://" + ip + ":" + port + "/api/library/upload?name=" + enc(finalName)
+                    + "&from=" + enc(deviceName(c));
+            conn = (HttpURLConnection) new URL(url).openConnection();
+            conn.setConnectTimeout(4000);
+            conn.setReadTimeout(120000);
+            conn.setRequestMethod("POST");
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/octet-stream");
+            conn.setFixedLengthStreamingMode(finalSize);
+            out = conn.getOutputStream();
+            byte[] buf = new byte[256 * 1024];
+            long sent = 0;
+            long lastAt = 0;
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                sent += n;
+                long now = android.os.SystemClock.uptimeMillis();
+                if (progress != null && (now - lastAt >= 180 || sent >= finalSize)) {
+                    try { progress.onProgress(index, total, finalName, sent, finalSize); } catch (Throwable t) { Logs.once("DropLibrary.java:upcb", t); }
+                    lastAt = now;
+                }
+            }
+            out.flush();
+            try { out.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:upoutclose", t); }
+            out = null;
+            int code = conn.getResponseCode();
+            InputStream resp = code >= 200 && code < 300 ? conn.getInputStream() : conn.getErrorStream();
+            String body = resp == null ? "" : readAll(resp);
+            JSONObject o = null;
+            try { o = new JSONObject(body); } catch (Throwable t) { Logs.once("DropLibrary.java:upjson", t); }
+            if (code != 200 || o == null || !o.optBoolean("ok")) {
+                String msg = o == null ? "" : o.optString("error", "");
+                if (msg.isEmpty()) msg = "发送失败（HTTP " + code + "）";
+                throw new IOException(msg);
+            }
+            return o;
+        } catch (ConnectException ce) {
+            throw new IOException("电脑不在线，请确认机场流量管家已打开");
+        } catch (SocketTimeoutException ste) {
+            throw new IOException("连接电脑超时，请确认和电脑连同一个 Wi-Fi");
+        } finally {
+            if (out != null) try { out.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:upout", t); }
+            if (in != null) try { in.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:upin", t); }
+            if (raw != null) try { raw.close(); } catch (Throwable t) { Logs.once("DropLibrary.java:upraw", t); }
+            if (conn != null) conn.disconnect();
+            if (tmp != null) {
+                try { if (!tmp.delete()) tmp.deleteOnExit(); } catch (Throwable t) { Logs.once("DropLibrary.java:updel", t); }
+            }
         }
     }
 }

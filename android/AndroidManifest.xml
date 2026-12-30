@@ -10,6 +10,8 @@
     <uses-permission android:name="android.permission.BIND_APPWIDGET" />
     <!-- 从桌面发起卸载：系统卸载器要求调用方声明此普通权限 -->
     <uses-permission android:name="android.permission.REQUEST_DELETE_PACKAGES" />
+    <!-- 余白投送收到 APK：允许调起系统安装器安装/更新应用（系统仍会弹确认，不会静默装） -->
+    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
     <uses-permission android:name="android.permission.READ_SMS" />
     <uses-permission android:name="android.permission.READ_MEDIA_IMAGES" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE"
@@ -18,6 +20,9 @@
     <uses-permission android:name="android.permission.READ_CALL_LOG" />
     <uses-permission android:name="android.permission.READ_CALENDAR" />
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- 余白 · 附近互传（LocalSend 兼容）：UDP 组播发现需要 MulticastLock，HTTPS 服务端走 INTERNET -->
+    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />
+    <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
     <!-- 余白投送：电脑拖照片/文件到屏幕边缘后，在任意界面（桌面/其它 App/游戏）弹悬浮窗预览 -->
     <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
@@ -109,6 +114,13 @@
             android:label="共享文件夹"
             android:theme="@style/YohakuTheme"
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|density|uiMode" />
+
+        <!-- 余白投送 · APK 安装中转：透明 Activity，调起系统安装器/授权页 -->
+        <activity
+            android:name=".ApkInstallActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" />
 
         <!-- 键盘语音：点面板麦克风后，读取输入法窗口并点它的语音按钮；录音/识别都由输入法完成 -->
         <service

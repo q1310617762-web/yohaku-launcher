@@ -128,6 +128,8 @@ public class DropGuardService extends Service {
         }
         // 进程里拉起投送轮询：Activity 没创建（被系统杀掉后服务自动重启 / 开机的粘性重启）时也能继续收图
         DropFlash.start(this);
+        // 同时拉起附近互传（LocalSend 兼容）：每台设备既是客户端也是 HTTPS 服务端，手机↔手机无需电脑中转
+        LocalSend.start(this);
         Logs.d(TAG, "guard running · sticky=" + (flags != 0));
         return START_STICKY;
     }
@@ -135,6 +137,7 @@ public class DropGuardService extends Service {
     @Override
     public void onDestroy() {
         Logs.d(TAG, "guard destroyed");
+        try { LocalSend.stop(this); } catch (Throwable t) { Logs.once("DropGuardService.java:lsStop", t); }
         super.onDestroy();
     }
 
@@ -169,7 +172,7 @@ public class DropGuardService extends Service {
         Notification.Builder b = new Notification.Builder(this, CHANNEL);
         b.setSmallIcon(icon)
                 .setContentTitle("余白 · 后台在线")
-                .setContentText("隔空投送接收中 · 切到其它应用或熄屏也能收到")
+                .setContentText("隔空投送与附近互传接收中 · 切到其它应用或熄屏也能收到")
                 .setContentIntent(pi)
                 .setOngoing(true)
                 .setOnlyAlertOnce(true)

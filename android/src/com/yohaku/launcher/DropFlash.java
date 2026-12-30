@@ -400,20 +400,20 @@ public final class DropFlash {
                     sp = prefs();
                     ip = sp.getString(K_IP, "");
                     port = sp.getInt(K_PORT, 38921);
-                    if (ip == null || ip.isEmpty()) { idle(1200); continue; }
+                    if (ip == null || ip.isEmpty()) { idle(500); continue; }
                 }
                 if (pollOnce(ip, port)) {
                     failures = 0;
                     // 刚收到投送就很快再拉一次：多选投送时后几张还在上传，也能并入同一张宫格
-                    idle(lastPollNew > 0 ? FOLLOW_POLL_MS : 900);
+                    idle(lastPollNew > 0 ? FOLLOW_POLL_MS : 600);
                 } else {
                     failures++;
-                    if (failures >= 3) {
+                    if (failures >= 2) {
                         failures = 0;
                         discoverAndSave();   // 电脑 IP 可能变了，重新广播找一次
-                        idle(1000);
+                        idle(300);
                     } else {
-                        idle(900);
+                        idle(600);
                     }
                 }
             } catch (Throwable t) {
@@ -455,8 +455,8 @@ public final class DropFlash {
                     + "&lsince=" + DropLibrary.lastDelRev(app)
                     + "&dname=" + URLEncoder.encode(DropLibrary.deviceName(app), "UTF-8");
             c = (HttpURLConnection) new URL(url).openConnection();
-            c.setConnectTimeout(2000);
-            c.setReadTimeout(2000);
+            c.setConnectTimeout(800);
+            c.setReadTimeout(1500);
             if (c.getResponseCode() != 200) return false;
             BufferedReader br = new BufferedReader(new InputStreamReader(c.getInputStream(), "UTF-8"));
             StringBuilder sb = new StringBuilder();
@@ -597,7 +597,7 @@ public final class DropFlash {
         try {
             sock = new DatagramSocket();
             sock.setBroadcast(true);
-            sock.setSoTimeout(1200);
+            sock.setSoTimeout(700);
             byte[] msg = MAGIC.getBytes("UTF-8");
             try {
                 sock.send(new DatagramPacket(msg, msg.length, InetAddress.getByName("255.255.255.255"), UDP_PORT));
@@ -622,7 +622,7 @@ public final class DropFlash {
             } catch (Exception e) {
                 Logs.once("DropFlash.java:subnetbcast", e);
             }
-            long deadline = SystemClock.uptimeMillis() + 1300;
+            long deadline = SystemClock.uptimeMillis() + 700;
             byte[] buf = new byte[2048];
             while (SystemClock.uptimeMillis() < deadline) {
                 DatagramPacket p = new DatagramPacket(buf, buf.length);
@@ -863,6 +863,7 @@ public final class DropFlash {
     private void enqueueBatch(final List<FlashItem> items) {
         if (items == null || items.isEmpty()) return;
         ArrayList<FlashItem> imgs = new ArrayList<>();
+        FlashItem apkItem = null;
         for (FlashItem it : items) {
             if (it == null) continue;
             if (!"image".equals(it.kind)) {
@@ -873,11 +874,17 @@ public final class DropFlash {
                         : "non-image saved fail: " + it.name;
                 Logs.d(TAG, "non-image drop " + msg);
                 playChime();
+                if (it.saved && it.savedUri != null && ApkInstall.isApk(it.name)) apkItem = it;
                 deleteQuietly(it.file);
                 scheduleFileFxStop();
                 continue;
             }
             imgs.add(it);
+        }
+        if (apkItem != null) {
+            String apkName = apkItem.savedName == null || apkItem.savedName.isEmpty()
+                    ? apkItem.name : apkItem.savedName;
+            ApkInstall.onApkReceived(app, apkItem.savedUri, apkName);
         }
         if (imgs.isEmpty()) return;
         if (overlayView != null || current != null) {

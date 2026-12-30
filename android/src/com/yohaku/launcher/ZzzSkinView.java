@@ -59,14 +59,30 @@ public class ZzzSkinView extends FrameLayout {
         String zzzBootstrapJson();
         String zzzDynamicJson();
         String zzzInfoJson();
+        /** CH.01 通告条 · 新闻快讯滚动 JSON（ZzzNews.json()，可能为空串 → 页面滚离线快讯） */
+        String zzzNewsJson();
         /** 桥里来的动作：宿主自己 post 到主线程 */
         void zzzOnLaunch(String pkg);
         void zzzOnOpenSettings();
+        /** CH.04 绳网推送新闻页：点新闻卡用系统浏览器打开原文（只放行 http/https） */
+        void zzzOnOpenUrl(String url);
         void zzzOnSetFavs(String json);
+        /** CH.01 常用应用 · 长按更换：6 个槽位包名 JSON 数组（按序号存，空串 = 自动补位） */
+        void zzzOnSetPicks(String json);
         void zzzOnHaptic();
         void zzzOnPage(String page);
+        /** CH.01 常用应用 · 更换面板打开/关闭：临时让 WebView 可获焦（否则面板里的搜索框在真机上无法唤起输入法） */
+        void zzzOnInputFocus(boolean on);
         /** 隔空投送：CH.01 桌面点了「移除照片」→ 宿主清掉 DropFlash 里最近一张投送照片 */
         void zzzOnDropClear();
+        /** 隔空投送：CH.01 收图牌点整块 → 打开「投送 · 共享文件夹」文件管理页（DropLibraryActivity） */
+        void zzzOnOpenDropLibrary();
+        /** CH.04 日程：系统日历今日日程 JSON（无权限时 perm=0） */
+        String zzzCalendarJson();
+        /** CH.04 日程：打开系统日历「新建日程」界面 */
+        void zzzOnAddEvent();
+        /** CH.04 日程：申请读取日历权限 */
+        void zzzOnRequestCalendar();
     }
 
     private final Host host;
@@ -76,12 +92,19 @@ public class ZzzSkinView extends FrameLayout {
     private volatile boolean destroyed = false;
     private boolean resumed = false;
     private boolean covered = false;
-    /** 页面当前所在的逻辑页：desk / apps（由 JS 的 YohakuZzz.page() 上报），返回键据此决定是否先关应用页 */
+    /** 页面当前所在的逻辑页：desk / apps / pick（由 JS 的 YohakuZzz.page() 上报），返回键据此决定先关哪一层 */
     private volatile String lastPage = "desk";
     /** 隔空投送 · 最近一次推给页面的收图 JSON（ZZZHost.drop）；页面没就绪 / 从后台回来时补推 */
     private volatile String pendingDrop = "";
     /** 投送浮窗关掉的信号在页面没就绪时先记下，onPageFinished / onHostResume 补发一次 dropFxStop */
     private volatile boolean pendingFxStop = false;
+    /** CH.01 通告条 · 最近一次推给页面的新闻快讯 JSON（ZZZHost.news）；页面没就绪 / 回前台时补推 */
+    private volatile String pendingNews = "";
+    /** CH.04 日程 · 最近一次推给页面的系统日历 JSON（ZZZHost.calendar）；页面没就绪 / 回前台时补推 */
+    private volatile String pendingCalendar = "";
+    /** 系统三键导航栏高度（px）：>0 时页面把底部 CTA 栏 / 胶囊标签 / UID 注记 / 图标格抬到导航栏上方；
+     *  手势导航为 0，页面沿用原来的铺满样子（不预留）。 */
+    private volatile int navInsetPx = 0;
     /** 本地 127.0.0.1 HTTP 服务：给 <video> 媒体栈一个真 HTTP 视频源（带 Range），WebView 的媒体请求不走 shouldInterceptRequest */
     private java.net.ServerSocket liveServer;
     private volatile int livePort = 0;
@@ -89,6 +112,11 @@ public class ZzzSkinView extends FrameLayout {
     private final java.util.LinkedHashMap<String, byte[]> liveCache =
             new java.util.LinkedHashMap<String, byte[]>(4, 0.75f, true) {
                 @Override protected boolean removeEldestEntry(Map.Entry<String, byte[]> eldest) { return size() > 3; }
+            };
+    /** CH.04 推送配图代理缓存：key=原图 https URL，value=图片字节 + MIME（最多 28 张，单张 ≤ 1.5MB 才缓存） */
+    private final java.util.LinkedHashMap<String, Object[]> imgCache =
+            new java.util.LinkedHashMap<String, Object[]>(32, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(Map.Entry<String, Object[]> eldest) { return size() > 28; }
             };
 
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
@@ -154,8 +182,11 @@ public class ZzzSkinView extends FrameLayout {
                 try {
                     js("window.ZZZHost&&ZZZHost.apply(" + JSONObject.quote(host.zzzBootstrapJson()) + ")");
                     applyActive();
+                    applyNav();
                     pushPendingDrop();
                     flushPendingFxStop();
+                    pushPendingNews();
+                    pushPendingCalendar();
                 } catch (Throwable t) {
                     Log.w(TAG, "page finish push failed", t);
                 }
@@ -216,6 +247,35 @@ public class ZzzSkinView extends FrameLayout {
         js("window.ZZZHost&&ZZZHost.dynamic(" + JSONObject.quote(dynamicJson) + ")");
     }
 
+    /** CH.01 通告条 · 新闻快讯滚动：宿主 ZzzNews 拿到新一批快讯后推给页面（同一批不重推；页面没就绪先记下，就绪后补推） */
+    public void pushNews(String newsJson) {
+        if (destroyed || newsJson == null || newsJson.isEmpty()) return;
+        if (newsJson.equals(pendingNews)) return;
+        pendingNews = newsJson;
+        js("window.ZZZHost&&ZZZHost.news&&ZZZHost.news(" + JSONObject.quote(newsJson) + ")");
+    }
+
+    /** 页面就绪 / 回到前台时把最近一批新闻 JSON 补推一遍（页面按内容签名去重，不会重排打断滚动） */
+    private void pushPendingNews() {
+        String n = pendingNews;
+        if (destroyed || n == null || n.isEmpty()) return;
+        js("window.ZZZHost&&ZZZHost.news&&ZZZHost.news(" + JSONObject.quote(n) + ")");
+    }
+
+    /** CH.04 日程：宿主读完系统日历后推给页面（ZZZHost.calendar）；页面没就绪先记下，就绪后补推 */
+    public void pushCalendar(String calJson) {
+        if (destroyed || calJson == null || calJson.isEmpty()) return;
+        if (calJson.equals(pendingCalendar)) return;
+        pendingCalendar = calJson;
+        js("window.ZZZHost&&ZZZHost.calendar&&ZZZHost.calendar(" + JSONObject.quote(calJson) + ")");
+    }
+
+    private void pushPendingCalendar() {
+        String c = pendingCalendar;
+        if (destroyed || c == null || c.isEmpty()) return;
+        js("window.ZZZHost&&ZZZHost.calendar&&ZZZHost.calendar(" + JSONObject.quote(c) + ")");
+    }
+
     /* ---------------- 隔空投送（余白投送）：桌面显示收到的照片 ---------------- */
 
     /** 给宿主拼收图地址：http://127.0.0.1:<port>/drop/<token>/<file>（token 同视频流，同机其它应用扫端口拿不到）；服务没起来返回空串 */
@@ -258,6 +318,19 @@ public class ZzzSkinView extends FrameLayout {
         applyActive();
     }
 
+    /** 宿主（MainActivity.applyInsets）：三键导航栏出现 / 高度变化 / 旋转 → 页面按 --nav 重排底部元素。
+     *  0 = 手势导航（不预留，保持原样）；页面未就绪时只记值，onPageFinished / init 时由页面通过 YohakuZzz.navInset() 取。 */
+    public void setNavInset(int px) {
+        px = Math.max(0, px);
+        if (px == navInsetPx) return;
+        navInsetPx = px;
+        applyNav();
+    }
+
+    private void applyNav() {
+        js("window.ZZZ&&ZZZ.setNavInset&&ZZZ.setNavInset(" + navInsetPx + ")");
+    }
+
     public void onHostResume() {
         if (destroyed) return;
         resumed = true;
@@ -265,6 +338,8 @@ public class ZzzSkinView extends FrameLayout {
         applyActive();
         pushPendingDrop();
         flushPendingFxStop();
+        pushPendingNews();
+        pushPendingCalendar();
     }
 
     public void onHostPause() {
@@ -280,9 +355,23 @@ public class ZzzSkinView extends FrameLayout {
         try { web.freeMemory(); } catch (Throwable ignored) { Logs.once("ZzzSkinView.java:trim", ignored); }
     }
 
-    /** 返回键：应用页打开时让页面自己关（带过渡），返回 true 表示已消费 */
+    /** 更换常用应用面板打开时临时让 WebView 可获焦（搜索框需要输入法）；关闭时恢复不可获焦，避免抢走宿主焦点 */
+    public void setInputFocus(boolean on) {
+        if (destroyed || web == null) return;
+        try {
+            web.setFocusable(on);
+            web.setFocusableInTouchMode(on);
+            if (on) web.requestFocus(); else { web.clearFocus(); }
+        } catch (Throwable ignored) { Logs.once("ZzzSkinView.java:inputFocus", ignored); }
+    }
+
+    /** 返回键：更换常用应用面板 / 应用页打开时让页面自己关（带过渡），返回 true 表示已消费 */
     public boolean handleBack() {
         if (destroyed || !pageReady) return false;
+        if ("pick".equals(lastPage)) {
+            js("window.ZZZ&&ZZZ.closePick&&ZZZ.closePick()");
+            return true;
+        }
         if (!"apps".equals(lastPage)) return false;
         js("window.ZZZ&&ZZZ.close&&ZZZ.close()");
         return true;
@@ -311,7 +400,7 @@ public class ZzzSkinView extends FrameLayout {
         try {
             liveServer = new java.net.ServerSocket(0, 8, java.net.InetAddress.getByName("127.0.0.1"));
             livePort = liveServer.getLocalPort();
-            livePool = java.util.concurrent.Executors.newFixedThreadPool(4);
+            livePool = java.util.concurrent.Executors.newFixedThreadPool(8);
             Thread t = new Thread(this::liveAcceptLoop, "ZzzLiveHttp");
             t.setDaemon(true);
             t.start();
@@ -377,8 +466,16 @@ public class ZzzSkinView extends FrameLayout {
                 writeHttp(out, "405 Method Not Allowed", "text/plain", null, 0, 0, 0, false, 0, null);
                 return;
             }
+            String imgPrefix = "/img/" + liveToken + "/";
             String livePrefix = "/live/" + liveToken + "/";
             String dropPrefix = "/drop/" + liveToken + "/";
+            if (path.startsWith(imgPrefix)) {
+                // CH.04 推送配图代理：GET /img/<token>/<urlencode(原图 https URL)> → 宿主代抓（带 UA/Referer）后回图
+                if (!serveImgProxy(out, method, path.substring(imgPrefix.length()))) {
+                    writeHttp(out, "404 Not Found", "text/plain", null, 0, 0, 0, false, 0, null);
+                }
+                return;
+            }
             if (path.startsWith(dropPrefix)) {
                 // 隔空投送 · 桌面收图：GET /drop/<token>/<file> → files/drop/<file>（只认当前这一张）
                 String dname = path.substring(dropPrefix.length());
@@ -518,6 +615,72 @@ public class ZzzSkinView extends FrameLayout {
         } catch (Throwable t) {
             if (!headersSent) Log.w(TAG, "drop serve fail " + name + " · " + t);
             else Log.d(TAG, "drop client closed " + name);
+            return true;   // 头已发出就不能再补写第二份
+        }
+    }
+
+    /** CH.04 推送配图代理：把页面传来的原图 URL 由宿主代抓（绕开页面 CSP 外链限制 + 带 Referer 防防盗链），命中缓存直接回 */
+    private boolean serveImgProxy(java.io.OutputStream out, String method, String rawTail) {
+        String url;
+        try {
+            url = java.net.URLDecoder.decode(rawTail == null ? "" : rawTail, "UTF-8");
+        } catch (Throwable t) {
+            return false;
+        }
+        if (!(url.startsWith("http://") || url.startsWith("https://")) || url.length() > 600) return false;
+        byte[] data = null;
+        String mime = "image/jpeg";
+        synchronized (imgCache) {
+            Object[] hit = imgCache.get(url);
+            if (hit != null) { data = (byte[]) hit[0]; mime = (String) hit[1]; }
+        }
+        if (data == null) {
+            java.net.HttpURLConnection conn = null;
+            try {
+                conn = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                conn.setConnectTimeout(5000);
+                conn.setReadTimeout(9000);
+                conn.setInstanceFollowRedirects(true);
+                conn.setRequestProperty("User-Agent", "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Mobile Safari/537.36");
+                conn.setRequestProperty("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8");
+                try {
+                    java.net.URI u = new java.net.URI(url);
+                    conn.setRequestProperty("Referer", u.getScheme() + "://" + u.getHost() + "/");
+                } catch (Throwable ignored) { Logs.once("ZzzSkinView.java:imgref", ignored); }
+                int code = conn.getResponseCode();
+                if (code != 200) return false;
+                String ct = conn.getContentType();
+                if (ct == null) ct = "";
+                int semi = ct.indexOf(';');
+                if (semi > 0) ct = ct.substring(0, semi);
+                ct = ct.trim().toLowerCase(java.util.Locale.US);
+                if (!ct.startsWith("image/")) return false;
+                mime = ct;
+                ByteArrayOutputStream bo = new ByteArrayOutputStream(64 * 1024);
+                try (InputStream in = conn.getInputStream()) {
+                    byte[] buf = new byte[16 * 1024];
+                    int n;
+                    while ((n = in.read(buf)) > 0) {
+                        bo.write(buf, 0, n);
+                        if (bo.size() > 3 * 1024 * 1024) { bo.reset(); break; }   // 超过 3MB 的图不要
+                    }
+                }
+                data = bo.toByteArray();
+                if (data.length == 0) return false;
+                if (data.length <= 1536 * 1024) {
+                    synchronized (imgCache) { imgCache.put(url, new Object[]{data, mime}); }
+                }
+            } catch (Throwable t) {
+                Log.d(TAG, "img proxy miss " + t);
+                return false;
+            } finally {
+                if (conn != null) { try { conn.disconnect(); } catch (Throwable ignored) { Logs.once("ZzzSkinView.java:imgdisc", ignored); } }
+            }
+        }
+        try {
+            writeHttp(out, "200 OK", mime, "GET".equals(method) ? data : null, 0, data.length, data.length, false, 0, null);
+            return true;
+        } catch (Throwable t) {
             return true;   // 头已发出就不能再补写第二份
         }
     }
@@ -675,6 +838,18 @@ public class ZzzSkinView extends FrameLayout {
             return trustedPage() ? host.zzzInfoJson() : "";
         }
 
+        /** CH.01 通告条 · 新闻快讯滚动 JSON；没缓存返回空串（页面滚离线快讯） */
+        @JavascriptInterface
+        public String news() {
+            return trustedPage() ? host.zzzNewsJson() : "";
+        }
+
+        /** 三键导航栏高度（px）；手势导航 / 非本地页面返回 0 */
+        @JavascriptInterface
+        public int navInset() {
+            return trustedPage() ? navInsetPx : 0;
+        }
+
         @JavascriptInterface
         public void launch(String pkg) {
             if (!trustedPage() || pkg == null || pkg.isEmpty()) return;
@@ -693,6 +868,50 @@ public class ZzzSkinView extends FrameLayout {
             main.post(() -> { if (!destroyed) host.zzzOnSetFavs(json); });
         }
 
+        /** CH.01 常用应用 · 长按更换：保存 6 个槽位的包名（JSON 数组） */
+        @JavascriptInterface
+        public void setPicks(String json) {
+            if (!trustedPage()) return;
+            main.post(() -> { if (!destroyed) host.zzzOnSetPicks(json); });
+        }
+
+        /** CH.01 常用应用 · 更换面板打开/关闭：临时放开 WebView 焦点以让搜索框唤起输入法（"1"/"0"） */
+        @JavascriptInterface
+        public void focusInput(String on) {
+            if (!trustedPage()) return;
+            final boolean f = "1".equals(on);
+            main.post(() -> { if (!destroyed) host.zzzOnInputFocus(f); });
+        }
+
+        /** CH.04 绳网推送新闻页：点新闻卡打开原文链接（宿主只放行 http/https） */
+        @JavascriptInterface
+        public void openUrl(String url) {
+            if (!trustedPage() || url == null) return;
+            String u = url.trim();
+            if (!(u.startsWith("http://") || u.startsWith("https://")) || u.length() > 600) return;
+            main.post(() -> { if (!destroyed) host.zzzOnOpenUrl(u); });
+        }
+
+        /** CH.04 日程：读系统日历今日日程（JSON 字符串；没权限时 perm=0） */
+        @JavascriptInterface
+        public String calendar() {
+            return trustedPage() ? host.zzzCalendarJson() : "";
+        }
+
+        /** CH.04 日程：点日期牌上的「+」→ 打开系统日历新建日程界面 */
+        @JavascriptInterface
+        public void addEvent() {
+            if (!trustedPage()) return;
+            main.post(() -> { if (!destroyed) host.zzzOnAddEvent(); });
+        }
+
+        /** CH.04 日程：申请 READ_CALENDAR 权限（授权后宿主会推一份新的 calendar JSON） */
+        @JavascriptInterface
+        public void requestCalendar() {
+            if (!trustedPage()) return;
+            main.post(() -> { if (!destroyed) host.zzzOnRequestCalendar(); });
+        }
+
         @JavascriptInterface
         public void haptic() {
             if (!trustedPage()) return;
@@ -702,7 +921,7 @@ public class ZzzSkinView extends FrameLayout {
         @JavascriptInterface
         public void page(String p) {
             if (!trustedPage()) return;
-            lastPage = "apps".equals(p) ? "apps" : "desk";
+            lastPage = "apps".equals(p) ? "apps" : ("pick".equals(p) ? "pick" : "desk");
             main.post(() -> {
                 if (destroyed) return;
                 // 切页后补一帧整层重绘（配合页面内 kickRepaint 一起兜底，防止 WebView 丢 tile 缺图）
@@ -716,6 +935,13 @@ public class ZzzSkinView extends FrameLayout {
         public void dropClear() {
             if (!trustedPage()) return;
             main.post(() -> { if (!destroyed) host.zzzOnDropClear(); });
+        }
+
+        /** 隔空投送：CH.01 收图牌点整块 → 打开投送文件管理页 */
+        @JavascriptInterface
+        public void openDropLibrary() {
+            if (!trustedPage()) return;
+            main.post(() -> { if (!destroyed) host.zzzOnOpenDropLibrary(); });
         }
     }
 }
