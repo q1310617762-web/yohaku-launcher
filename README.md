@@ -12,7 +12,7 @@
 
 ## 下载安装
 
-现成安装包见 [Releases](https://github.com/q1310617762-web/yohaku-launcher/releases/latest)：下载 YOHAKU_0.3.218.apk（约 463 MB，Android 12 及以上）后允许「安装未知应用」并安装，按提示设为默认桌面即可。APK 单独放在 Releases，不进入 Git 仓库；安装包内含第三方游戏素材，仅供个人学习交流，请勿商用或二次分发。
+现成安装包见 [Releases](https://github.com/q1310617762-web/yohaku-launcher/releases/latest)：下载 YOHAKU_0.3.218.apk（约 440 MB，Android 12 及以上）后允许「安装未知应用」并安装，按提示设为默认桌面即可。APK 单独放在 Releases，不进入 Git 仓库；安装包内含第三方游戏素材，仅供个人学习交流，请勿商用或二次分发。
 
 ## 有什么
 
