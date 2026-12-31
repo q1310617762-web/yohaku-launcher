@@ -70,8 +70,8 @@ done
 
 OUT="$ROOT/build"
 APP="Yohaku"
-VER_CODE=232
-VER_NAME=0.3.218
+VER_CODE=236
+VER_NAME=0.3.222
 ASSETS="${YOHKAU_ASSETS_DIR:-$ROOT/assets}"
 # Release builds ship arm64 + 32-bit ARM; append x86/x86_64 only for emulator builds.
 ABIS="${YOHKAU_ABIS:-arm64-v8a,armeabi-v7a}"
@@ -126,6 +126,7 @@ if [ -d "$ROOT/tests" ]; then
     "$JAVA/java$EXE" -cp "$OUT/classes${CP_SEP}$OUT/test-classes" com.yohaku.launcher.EndpointPolicyTest
     "$JAVA/java$EXE" -cp "$OUT/classes${CP_SEP}$OUT/test-classes" com.yohaku.launcher.HttpRangeTest
     "$JAVA/java$EXE" -cp "$OUT/classes${CP_SEP}$OUT/test-classes" com.yohaku.launcher.LocalSendCryptoTest
+    "$JAVA/java$EXE" -cp "$OUT/classes${CP_SEP}$OUT/test-classes" com.yohaku.launcher.UpdateVersionTest
   fi
 fi
 
@@ -149,7 +150,7 @@ apk, dex_dir, assets_root = sys.argv[1], sys.argv[2], sys.argv[3]
 with zipfile.ZipFile(apk, "a", zipfile.ZIP_DEFLATED) as z:
     for dex in sorted(glob.glob(os.path.join(dex_dir, "classes*.dex"))):
         z.write(dex, os.path.basename(dex))
-    skip_assets = {"assets/zzz/index.music_v2.draft.html"}
+    skip_assets = {"assets/zzz/index.music_v2.draft.html", "assets/zzz/index.tabfix.draft.html"}
     if os.path.isdir(assets_root):
         for base, dirs, files in os.walk(assets_root):
             for f in files:

@@ -12,7 +12,7 @@
 
 ## 下载安装
 
-现成安装包见 [Releases](https://github.com/q1310617762-web/yohaku-launcher/releases/latest)：下载 YOHAKU_0.3.221.apk（约 254 MB，Android 12 及以上）后允许「安装未知应用」并安装，按提示设为默认桌面即可。APK 单独放在 Releases，不进入 Git 仓库；安装包内含第三方游戏素材，仅供个人学习交流，请勿商用或二次分发。
+现成安装包见 [Releases](https://github.com/q1310617762-web/yohaku-launcher/releases/latest)：下载 YOHAKU_0.3.222.apk（约 254 MB，Android 12 及以上）后允许「安装未知应用」并安装，按提示设为默认桌面即可。APK 单独放在 Releases，不进入 Git 仓库；安装包内含第三方游戏素材，仅供个人学习交流，请勿商用或二次分发。
 
 ## 有什么
 
@@ -20,6 +20,7 @@
 - 全部应用：搜索、字母索引、分组。
 - 多套皮肤：默认「钴蓝秩序」、绝区零「新艾利都终端」、空月之歌「MOON」、死之执政「RONOVA」；设置里切换，用户桌面数据不动。
 - GitHub 更新提示：桌面自动检查 GitHub Releases，有新版本时弹窗，点「下载更新」打开浏览器下载最新 APK；设置 → 关于 → 检查 GitHub 更新可手动检查。
+- 绝区零 CH.05 代理人终端：点击立绘在「基础 / 技能 / 装备」三姿态间固定循环，底部「全部 / 最近 / 收藏」只筛选应用、不驱动角色动作（0.3.222 修复）。
 - 其他：AI Live2D 小组件、语音输入、电脑到手机的「投送」、跨设备共享收件箱、同进程 Xray VPN 等功能的 Java 侧实现。
 - 目标 Android 12 及以上（minSdk 31，targetSdk 35）。
 

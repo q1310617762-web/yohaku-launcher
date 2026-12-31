@@ -4439,11 +4439,11 @@ window.ZZZ_LIVE = {"w":1340,"h":1440,"fps":30,"clips":{"base_lean":{"src":"clip_
   })();
   const xyLive = $('#xyLive');
   const ROUTES = {
-    'base>lean': ['base_lean'], 'base>equip': ['base_equip'],
-    'lean>base': ['lean_base'], 'lean>equip': ['lean_equip'],
-    'salute>base': ['salute_base'], 'salute>equip': ['salute_equip'],
-    'equip>base': ['equip_base'], 'equip>salute': ['equip_salute']
+    'base>lean': ['base_lean'],
+    'lean>equip': ['lean_equip'],
+    'equip>base': ['equip_base']
   };
+  const POSE_CYCLE = ['base', 'lean', 'equip'];
   const V = {
     el: {}, clipOrder: [], booted: false, on: false, started: false,
     pose: 'base', mode: 'idle', clipName: null, chain: [], pend: null,
@@ -4721,6 +4721,11 @@ window.ZZZ_LIVE = {"w":1340,"h":1440,"fps":30,"clips":{"base_lean":{"src":"clip_
     if (!V.started) { V.pend = target; return; }
     if (V.mode === 'clip') { V.pend = target; return; }
     startTransition(V.pose, target);
+  }
+  function cyclePose() {
+    const i = POSE_CYCLE.indexOf(V.pose);
+    const next = POSE_CYCLE[(i + 1) % POSE_CYCLE.length];
+    goPose(next);
   }
   function livePause() {
     if (!V.on) return;
@@ -5255,11 +5260,6 @@ window.ZZZ_LIVE = {"w":1340,"h":1440,"fps":30,"clips":{"base_lean":{"src":"clip_
   }
 
   /* ---------------- 全部应用（横屏）：全部 / 最近 / 收藏 ---------------- */
-  function targetPoseForTab(t, curPose) {
-    if (t === 0) return 'base';
-    if (t === 2) return 'equip';
-    return (curPose === 'equip' || curPose === 'salute') ? 'salute' : 'lean';
-  }
   function pageSize() { if (isLand()) return 10; return 16; }
   function fmtWhen(ts) {
     const m = Math.floor((Date.now() - ts) / 60000);
@@ -5500,13 +5500,11 @@ window.ZZZ_LIVE = {"w":1340,"h":1440,"fps":30,"clips":{"base_lean":{"src":"clip_
     i = Math.max(0, Math.min(2, i));
     if (screen.classList.contains('fold') && !xySheetOpen) setXySheet(true);
     if (i === state.tab) return;
-    const target = targetPoseForTab(i, V.pose);
     state.tab = i;
     state.page = 0;
     haptic();
     updateTabUI();
     renderApps();
-    goPose(target);
   }
   function cycleTab() { setTab((state.tab + 1) % 3); }
   function persistFavs() {
@@ -6485,7 +6483,7 @@ window.ZZZ_LIVE = {"w":1340,"h":1440,"fps":30,"clips":{"base_lean":{"src":"clip_
     }
     if (t.closest('#xySettings')) { openSettings(); return; }
     if (t.closest('#xyGuide')) { toggleGuide(); haptic(); return; }
-    if (t.closest('#xyChar')) { cycleTab(); return; }
+    if (t.closest('#xyChar')) { cyclePose(); return; }
     const appEl = t.closest('.wt-item, .xy-app, .xy-papp, .appcard, .dock-slot, .gcard, .tool');
     if (appEl) { launchApp(appEl.dataset.pkg, appEl.dataset.app, appEl.dataset.en); return; }
     if (xyFile && xyFile.classList.contains('on') && !t.closest('#xyFile')) toggleGuide(false);
@@ -7397,8 +7395,8 @@ window.ZZZ_LIVE = {"w":1340,"h":1440,"fps":30,"clips":{"base_lean":{"src":"clip_
     pick: function (i) { if (state.apps) setApps(false); if (state.ch !== 0) setCh(0); openPickSheet(i == null ? 0 : i); },
     closePick: function () { closePickSheet(); },
     tab: function (i) { setTab(i); },
-    cycle: function () { cycleTab(); },
-    pose: function (p) { goPose(p === 'front' ? 'base' : p === 'turned' ? 'lean' : p); },
+    cycle: function () { cyclePose(); },
+    pose: function (p) { goPose(p === 'front' ? 'base' : (p === 'turned' || p === 'skill') ? 'lean' : p); },
     setActive: function (on) { setHostActive(on); },
     refresh: function () { refreshInfo(); },
     turn: function () {

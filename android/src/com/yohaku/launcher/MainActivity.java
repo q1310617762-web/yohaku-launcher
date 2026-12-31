@@ -276,6 +276,10 @@ public class MainActivity extends Activity {
     private final java.util.Random flipRnd = new java.util.Random();
     private boolean settingsOpen = false;        // 设置页是否打开
     private FrameLayout settingsPane;
+    // GitHub 更新提示（桌面自动检查 / 设置页手动检查共用）
+    private AlertDialog githubUpdateDialog;
+    private GithubUpdate.Release pendingGithubUpdate;
+    private boolean githubUpdateUiActive;
     // ===== 设置项缓存（onCreate 读一次，改设置时同步更新）=====
     private boolean autoFlipOn = true;          // 磁贴自动翻面
     private long flipMs = 4200L;                // 翻面间隔
@@ -1388,6 +1392,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         if (deviceBlocked) return;
+        githubUpdateUiActive = true;
         handleVpnIntent(getIntent());
         // 回到桌面（可见状态）兜底一次后台在线守护：首次冷启动若被 Android 12+ 拦截了前台服务启动，这里补上
         DropGuardService.sync(this);
@@ -1448,6 +1453,15 @@ public class MainActivity extends Activity {
         // 从系统授权页返回后，设置页里的投送开关/权限状态要跟着刷新
         DropFlash.maybeAskOverlay(this);
         if (settingsOpen) refreshSettings();
+        // GitHub：回到桌面后稍等首帧，再检查新版本（30 分钟节流）。检查结果回来时若已切走，存成 pending。
+        if (root != null) {
+            if (pendingGithubUpdate != null) {
+                final GithubUpdate.Release pending = pendingGithubUpdate;
+                pendingGithubUpdate = null;
+                root.post(() -> showGithubUpdate(pending));
+            }
+            root.postDelayed(this::autoCheckGithubUpdate, 1500);
+        }
     }
 
     @Override
@@ -1461,6 +1475,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onPause() {
         super.onPause();
+        githubUpdateUiActive = false;
         if (deviceBlocked) return;
         activityResumed = false;
         // 进后台：停掉所有定时器、翻面、设计动效与视频解码，别在别人应用上面继续画
@@ -9445,6 +9460,10 @@ private void maybeShowGuide() {
                 "v" + versionName() + " · " + specs.size() + " 块磁贴 · " + allApps.size() + " 个应用",
                 settingsChip("v" + versionName(), false, false),
                 false, false, null);
+        addSettingsRow(about, GlyphView.SPARK, "检查 GitHub 更新",
+                "有新版本时会在桌面提示更新",
+                settingsChip("检查", true, false),
+                false, false, this::manualCheckGithubUpdate);
 
         // ---- 联系我（设置页最底部） ----
         final String contactQq = "1310617762";
@@ -10242,6 +10261,69 @@ private void maybeShowGuide() {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
         } catch (Exception e) {
             return "0.3.0";
+        }
+    }
+
+    // ================= GitHub 更新提示 =================
+
+    private final GithubUpdate.Listener githubUpdateListener = new GithubUpdate.Listener() {
+        @Override public void onUpdate(GithubUpdate.Release release, boolean manual) {
+            if (isFinishing() || isDestroyed()) return;
+            if (!githubUpdateUiActive || guideOverlay != null) {
+                pendingGithubUpdate = release;
+                return;
+            }
+            showGithubUpdate(release);
+        }
+
+        @Override public void onUpToDate(boolean manual) {
+            if (manual && githubUpdateUiActive && !isFinishing()) {
+                toast("当前已是最新版本 v" + versionName());
+            }
+        }
+
+        @Override public void onError(boolean manual, String message) {
+            if (manual && githubUpdateUiActive && !isFinishing()) {
+                toast("检查更新失败：" + (message == null || message.trim().isEmpty() ? "请稍后重试" : message));
+            }
+        }
+    };
+
+    private void autoCheckGithubUpdate() {
+        if (!githubUpdateUiActive || deviceBlocked || isFinishing() || isDestroyed()) return;
+        if (guideOverlay != null) return;
+        GithubUpdate.check(this, false, githubUpdateListener);
+    }
+
+    private void manualCheckGithubUpdate() {
+        toast("正在检查 GitHub 更新…");
+        GithubUpdate.check(this, true, githubUpdateListener);
+    }
+
+    private void showGithubUpdate(final GithubUpdate.Release release) {
+        if (release == null || isFinishing() || isDestroyed()) return;
+        if (UpdateVersion.compare(release.version, versionName()) <= 0) return;
+        if (githubUpdateDialog != null && githubUpdateDialog.isShowing()) return;
+        GithubUpdate.markPrompted(this, release.version);
+        String msg = "GitHub 上发现了新版本 v" + release.version + "\n"
+                + "当前版本：v" + versionName() + "\n\n"
+                + "点击「下载更新」将在浏览器打开 APK 下载，下载完成后按系统提示安装。";
+        AlertDialog dlg = new AlertDialog.Builder(this)
+                .setTitle("发现新版本 v" + release.version)
+                .setMessage(msg)
+                .setPositiveButton("下载更新", (d, w) -> openBrowser(release.apkUrl))
+                .setNegativeButton("稍后", null)
+                .create();
+        dlg.setOnDismissListener(d -> {
+            if (githubUpdateDialog == dlg) githubUpdateDialog = null;
+        });
+        githubUpdateDialog = dlg;
+        try {
+            dlg.show();
+        } catch (Throwable t) {
+            githubUpdateDialog = null;
+            pendingGithubUpdate = release;
+            Logs.once("MainActivity.java:githubUpdateDialog", t);
         }
     }
 
